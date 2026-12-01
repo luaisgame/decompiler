@@ -2765,6 +2765,89 @@ async def mc_api_backup_delete(request):
         return web.json_response({"error": str(e)}, status=500)
     return web.json_response({"ok": True})
 
+
+# --------------------------------------------------------------------------
+# TCPShield / proxy mode: one click puts the server behind the shield so every
+# player connects through the edge nearest to them (low ping for everyone).
+# --------------------------------------------------------------------------
+def _mc_set_properties_value(server_dir, key, value):
+    """Set key=value inside server.properties; preserves everything else."""
+    path = os.path.join(server_dir, "server.properties")
+    if not os.path.isfile(path):
+        return False
+    lines = []
+    with open(path, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    found = False
+    for i, line in enumerate(lines):
+        if line.strip().startswith(key + "=") or line.strip().startswith(key + " "):
+            lines[i] = f"{key}={value}"
+            found = True
+            break
+    if not found:
+        lines.append(f"{key}={value}")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+    return True
+
+
+def _mc_shield_state(server_dir):
+    """(shielded, address) for a server."""
+    shielded = False
+    address = ""
+    marker = os.path.join(server_dir, ".tcpshield")
+    if os.path.isfile(marker):
+        shielded = True
+        try:
+            with open(marker, "r", encoding="utf-8") as fh:
+                address = fh.read().strip()
+        except Exception:
+            pass
+    return shielded, address
+
+
+async def mc_api_shield(request):
+    name = request.query.get("name", "") if request.method == "GET" else ""
+    if not _mc_can(request, name, "version"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if request.method == "GET":
+        server_dir = _mc_safe_server_dir(name)
+        if not server_dir:
+            return web.json_response({"error": "Server not found"}, status=404)
+        shielded, address = _mc_shield_state(server_dir)
+        return web.json_response({"shielded": shielded, "address": address})
+
+    data = await request.json()
+    name = data.get("name", "").strip()
+    if not _mc_can(request, name, "version"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    server_dir = _mc_safe_server_dir(name)
+    if not server_dir:
+        return web.json_response({"error": "Server not found"}, status=404)
+    proc = mc_processes.get(name)
+    if proc is not None and proc.returncode is None:
+        return web.json_response({"error": "Stop the server before changing shield mode"}, status=400)
+    shielded = bool(data.get("shielded", False))
+    address = (data.get("address") or "").strip()
+    marker = os.path.join(server_dir, ".tcpshield")
+    if shielded:
+        if address:
+            if not re.match(r"^[a-zA-Z0-9.-]+\.[a-z]{2,}$", address):
+                return web.json_response({"error": "Invalid shield address (e.g. nullblood.tcp-shield.com)"}, status=400)
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write(address)
+        elif not os.path.isfile(marker):
+            return web.json_response({"error": "Add the shield address first (e.g. nullblood.tcp-shield.com)"}, status=400)
+        _mc_set_properties_value(server_dir, "server-ip", "127.0.0.1")
+    else:
+        if os.path.isfile(marker):
+            os.remove(marker)
+        _mc_set_properties_value(server_dir, "server-ip", "")
+    shielded_now, address_now = _mc_shield_state(server_dir)
+    return web.json_response({"ok": True, "shielded": shielded_now, "address": address_now})
+
 def _mc_find_jar(server_dir):
     for f in os.listdir(server_dir):
         if f.endswith(".jar") and "installer" not in f.lower():
@@ -4771,6 +4854,9 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .console-header .actions .mods:hover,.console-header .actions .mods.active{background:rgba(88,101,242,.14);border-color:rgba(88,101,242,.5)}
 .console-header .actions .backups{border-color:rgba(96,165,250,.3);color:#93c5fd}
 .console-header .actions .backups:hover,.console-header .actions .backups.active{background:rgba(96,165,250,.12);border-color:rgba(96,165,250,.5);color:#bfdbfe}
+.console-header .actions .shield{border-color:rgba(34,211,238,.3);color:#67e8f9}
+.console-header .actions .shield:hover,.console-header .actions .shield.active{background:rgba(34,211,238,.12);border-color:rgba(34,211,238,.5);color:#a5f3fc}
+.shield-panel{border-bottom:1px solid rgba(34,211,238,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:240px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .backups-panel{border-bottom:1px solid rgba(96,165,250,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:280px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .backup-act{padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:rgba(255,255,255,.65);font-size:11px;cursor:pointer;font-family:inherit;transition:all .15s;white-space:nowrap}
 .backup-act:hover{background:rgba(255,255,255,.08);color:#fff}
@@ -5095,12 +5181,14 @@ function consoleShell(name){
   if(canPriv('backup'))h+='<button class="backup" onclick="createBackup()">Backup</button>';
   if(canPriv('backup'))h+='<button class="backups" id="backupsBtn" onclick="toggleBackups()">Backups</button>';
   if(canPriv('version'))h+='<button class="version" onclick="changeServerVersion()">Version</button>';
+  if(canPriv('version'))h+='<button class="shield" id="shieldBtn" onclick="toggleShield()">Shield</button>';
   if(canPriv('icon'))h+='<button class="icon-upload" onclick="document.getElementById(\'serverIconInput\').click()">Icon</button>';
   if(canPriv('delete'))h+='<button class="rename" onclick="renameServer()">Rename</button>';
   if(canPriv('delete'))h+='<button class="delete" onclick="deleteServer()">Delete</button>';
   h+='<input id="serverIconInput" type="file" accept="image/*" style="display:none" onchange="openIconCrop(this)"></div></div>';
   h+='<div class="mods-panel" id="modsPanel" style="display:none"></div>';
   h+='<div class="backups-panel" id="backupsPanel" style="display:none"></div>';
+  h+='<div class="shield-panel" id="shieldPanel" style="display:none"></div>';
   h+='<div class="console-output" id="consoleOutput"></div>';
   var canSend=canPriv('command');
   h+='<div class="console-input-wrap"><span class="prompt">&gt;</span><div class="cmd-box"><input type="text" id="cmdInput" placeholder="'+(canSend?'Type a command... (Tab autocomplete \u00b7 \u2191/\u2193 history)':'Command access not granted')+'" autocomplete="off" '+(canSend?'':'disabled')+' onkeydown="cmdKey(event)" oninput="cmdFilter()" onfocus="cmdFocus(true)" onblur="cmdFocus(false)"><div class="cmd-palette" id="cmdPalette"></div></div></div>';
@@ -5111,6 +5199,7 @@ function selectServer(name){
   autoScroll=true;
   modsVisible=false;
   backupsVisible=false;
+  shieldVisible=false;
   suggestLoaded=false;detectedCmds=[];buildDyn();mcKnownPlayers=[];
   cmdTabBase='';cmdTabIndex=-1;cmdTabCands=[];
   closeFiles();
@@ -5663,6 +5752,40 @@ function deleteBackup(backup){
     if(d.error){alert(d.error);return}
     toast('Deleted '+backup+'.');
     loadBackups();
+  });
+}
+var shieldVisible=false;
+function toggleShield(){
+  shieldVisible=!shieldVisible;
+  var panel=document.getElementById('shieldPanel');
+  var btn=document.getElementById('shieldBtn');
+  if(!panel)return;
+  if(shieldVisible){panel.style.display='';if(btn)btn.classList.add('active');loadShield()}
+  else{panel.style.display='none';if(btn)btn.classList.remove('active')}
+}
+function loadShield(){
+  var panel=document.getElementById('shieldPanel');
+  if(!panel||!activeServer)return;
+  fetch('/api/mc/shield?name='+encodeURIComponent(activeServer),{credentials:'include'}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){panel.innerHTML='<div class="no-mods">'+escapeHtml(d.error)+'</div>';return}
+    var state=d.shielded
+      ?'<span style="color:#86efac">Shielded \u2014 players join via <b>'+escapeHtml(d.address||'')+'</b></span>'
+      :'<span style="color:#fbbf24">Direct \u2014 players join your IP directly</span>';
+    panel.innerHTML='<div class="mods-title"><span>TCPShield</span></div>'
+      +'<div class="no-mods" style="margin-bottom:8px">'+state+'</div>'
+      +'<div class="mod-item"><div style="flex:1;padding-right:10px;min-width:0"><input type="text" id="shieldAddr" placeholder="nullblood.tcp-shield.com" value="'+escapeAttr(d.address||'')+'" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:#fff;font-size:12px;font-family:inherit;outline:none"></div>'
+      +'<button class="backup-act" onclick="setShield(true)">'+(d.shielded?'Update':'Enable Shield')+'</button>'
+      +(d.shielded?'<button class="backup-act danger" onclick="setShield(false)">Disable</button>':'')
+      +'</div>'
+      +'<div class="no-mods">Stop the server first. When shielded it only accepts the shield\u2019s connection \u2014 players join via the address above and everyone gets low ping through the nearest TCPShield edge.</div>';
+  }).catch(function(){panel.innerHTML='<div class="no-mods">Could not load shield settings.</div>'});
+}
+function setShield(on){
+  var addr=(document.getElementById('shieldAddr')||{}).value||'';
+  fetch('/api/mc/shield',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer,shielded:on,address:addr})}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){alert(d.error);return}
+    toast(on?('Shield enabled \u2014 players join via '+d.address):'Shield disabled \u2014 direct connections allowed');
+    loadShield();
   });
 }
 var iconCrop={img:null,fileInput:null,scale:1,left:0,top:0,width:0,height:0,size:0,x:0,y:0,dragging:false,startX:0,startY:0,startCropX:0,startCropY:0};
@@ -7615,6 +7738,8 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_get("/api/mc/backup-download", mc_api_backup_download)
     app.router.add_post("/api/mc/backup-restore", mc_api_backup_restore)
     app.router.add_post("/api/mc/backup-delete", mc_api_backup_delete)
+    app.router.add_get("/api/mc/shield", mc_api_shield)
+    app.router.add_post("/api/mc/shield", mc_api_shield)
     app.router.add_get("/api/mc/servers", mc_api_servers)
     app.router.add_get("/api/mc/permissions", mc_api_permissions)
     app.router.add_post("/api/mc/permissions", mc_api_add_permission)
