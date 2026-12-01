@@ -2546,22 +2546,81 @@ async def mc_api_rename(request):
         _mc_save_acl(acl)
     return web.json_response({"ok": True, "name": new_name})
 
+def _mc_backup_group(server_name):
+    return os.path.join(MC_DIR, "backups", server_name)
+
+
+def _mc_dir_size(path):
+    total = 0
+    try:
+        for root, dirs, files in os.walk(path):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _mc_backup_ignore(dirpath, names):
+    """What a backup copy leaves out: other backups, locks and runtime state.
+
+    .loader / .mc_version / .javaargs are KEPT - they are what lets a restored
+    backup boot again with the same loader and version."""
+    ignore = set()
+    for n in names:
+        full = os.path.join(dirpath, n)
+        if os.path.isdir(full):
+            if n == "backups" or n.startswith("."):
+                ignore.add(n)
+        else:
+            if n.endswith((".lock", ".tmp")) or n == ".keepalive":
+                ignore.add(n)
+            elif n.startswith(".") and n not in (".loader", ".mc_version", ".javaargs"):
+                ignore.add(n)
+    return ignore
+
+
+def _mc_next_backup_number(server_name):
+    backup_dir = _mc_backup_group(server_name)
+    best = 0
+    if os.path.isdir(backup_dir):
+        for entry in os.listdir(backup_dir):
+            if entry.startswith("backup") and entry[6:].isdigit() \
+                    and os.path.isdir(os.path.join(backup_dir, entry)):
+                best = max(best, int(entry[6:]))
+    return best + 1
+
+
 def _mc_create_backup(server_name, server_dir):
+    """Copy the server into backups/<name>/backup<N> (a real folder).
+
+    Folders instead of zips: a backup is instantly browsable, can be copied
+    to another machine, and restored or ported into a new server any time."""
     if not _mc_valid_server_name(server_name):
         raise ValueError("Invalid server name")
-    backup_dir = os.path.join(MC_DIR, "backups", server_name)
+    backup_dir = _mc_backup_group(server_name)
     os.makedirs(backup_dir, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup_path = os.path.join(backup_dir, f"{server_name}-{stamp}.zip")
-    with zipfile.ZipFile(backup_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        for root, dirs, files in os.walk(server_dir):
-            dirs[:] = [directory for directory in dirs if directory not in ("backups",) and not directory.startswith(".")]
+    n = _mc_next_backup_number(server_name)
+    dest = os.path.join(backup_dir, f"backup{n}")
+    shutil.copytree(server_dir, dest, ignore=_mc_backup_ignore)
+    return dest
+
+
+def _mc_zip_folder(src, dest_zip):
+    os.makedirs(os.path.dirname(dest_zip), exist_ok=True)
+    tmp = dest_zip + ".part"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as archive:
+        for root, dirs, files in os.walk(src):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
             for filename in files:
-                if filename.endswith((".lock", ".tmp")) or filename.startswith("."):
-                    continue
                 path = os.path.join(root, filename)
-                archive.write(path, os.path.relpath(path, server_dir))
-    return backup_path
+                if os.path.isfile(path):
+                    archive.write(path, os.path.relpath(path, src))
+    os.replace(tmp, dest_zip)
+
 
 async def mc_api_backup(request):
     data = await request.json()
@@ -2571,11 +2630,16 @@ async def mc_api_backup(request):
     server_dir = _mc_safe_server_dir(name)
     if not server_dir:
         return web.json_response({"error": "Server not found"}, status=404)
+    # flush the world first so the folder copy is a consistent snapshot
+    proc = mc_processes.get(name)
+    if proc is not None and proc.returncode is None:
+        await _mc_run_command_capture(name, "save-all flush", timeout=3.0, silent=True)
     try:
         backup_path = await asyncio.to_thread(_mc_create_backup, name, server_dir)
-        return web.json_response({"ok": True, "name": os.path.basename(backup_path)})
+        return web.json_response({"ok": True, "backup": os.path.basename(backup_path)})
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
+
 
 async def mc_api_backups(request):
     name = request.query.get("name", "")
@@ -2583,29 +2647,123 @@ async def mc_api_backups(request):
         return web.json_response({"error": "unauthorized"}, status=401)
     if not _mc_valid_server_name(name):
         return web.json_response({"error": "Invalid server name"}, status=400)
-    backup_dir = os.path.join(MC_DIR, "backups", name)
+    backup_dir = _mc_backup_group(name)
     if not os.path.isdir(backup_dir):
         return web.json_response({"backups": []})
     backups = []
-    for filename in sorted(os.listdir(backup_dir), reverse=True):
+    for filename in os.listdir(backup_dir):
         path = os.path.join(backup_dir, filename)
-        if filename.endswith(".zip") and os.path.isfile(path):
-            backups.append({"name": filename, "size": os.path.getsize(path), "created": os.path.getmtime(path)})
+        if filename.startswith("backup") and filename[6:].isdigit() and os.path.isdir(path):
+            backups.append({"name": filename, "type": "folder",
+                            "size": _mc_dir_size(path), "created": os.path.getmtime(path)})
+        elif filename.endswith(".zip") and os.path.isfile(path):
+            backups.append({"name": filename, "type": "zip",
+                            "size": os.path.getsize(path), "created": os.path.getmtime(path)})
+    backups.sort(key=lambda b: b["created"], reverse=True)
     return web.json_response({"backups": backups})
+
 
 async def mc_api_backup_download(request):
     name = request.query.get("name", "")
-    filename = os.path.basename(request.query.get("file", ""))
+    backup = os.path.basename(request.query.get("file", ""))
     if not _mc_can(request, name, "backup"):
         return web.json_response({"error": "unauthorized"}, status=401)
     if not _mc_valid_server_name(name):
         return web.json_response({"error": "Invalid server name"}, status=400)
-    if not filename.endswith(".zip"):
-        return web.json_response({"error": "Invalid backup"}, status=400)
-    path = os.path.join(MC_DIR, "backups", name, filename)
-    if not os.path.isfile(path):
+    backup_dir = _mc_backup_group(name)
+    path = os.path.join(backup_dir, backup)
+    if backup.endswith(".zip") and os.path.isfile(path):
+        return web.FileResponse(path, headers={"Content-Disposition": f'attachment; filename="{backup}"'})
+    if backup.startswith("backup") and backup[6:].isdigit() and os.path.isdir(path):
+        tmp_dir = os.path.join(backup_dir, "_tmpdl")
+        os.makedirs(tmp_dir, exist_ok=True)
+        zip_path = os.path.join(tmp_dir, f"{name}-{backup}.zip")
+        try:
+            if not os.path.isfile(zip_path):
+                await asyncio.to_thread(_mc_zip_folder, path, zip_path)
+            return web.FileResponse(
+                zip_path,
+                headers={"Content-Disposition": f'attachment; filename="{name}-{backup}.zip"'})
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=500)
+    return web.json_response({"error": "Backup not found"}, status=404)
+
+
+async def mc_api_backup_restore(request):
+    data = await request.json()
+    name = data.get("name", "").strip()
+    backup = os.path.basename(data.get("backup", ""))
+    into = (data.get("into") or "").strip() or name
+    if not _mc_can(request, name, "backup"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if not _mc_valid_server_name(name):
+        return web.json_response({"error": "Server not found"}, status=404)
+    backup_dir = _mc_backup_group(name)
+    path = os.path.join(backup_dir, backup)
+    if not (backup.startswith("backup") and backup[6:].isdigit()) or not os.path.isdir(path):
         return web.json_response({"error": "Backup not found"}, status=404)
-    return web.FileResponse(path, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+    if into == name:
+        proc = mc_processes.get(name)
+        if proc is not None and proc.returncode is None:
+            return web.json_response({"error": "Stop the server before restoring a backup"}, status=400)
+        server_dir = _mc_safe_server_dir(name)
+        if not server_dir:
+            return web.json_response({"error": "Server not found"}, status=404)
+        # keep the current files recoverable instead of deleting them outright
+        trash = os.path.join(backup_dir, f"_old_{time.strftime('%Y%m%d-%H%M%S')}")
+        try:
+            os.rename(server_dir, trash)
+        except OSError as e:
+            return web.json_response({"error": f"Could not move current files aside: {e}"}, status=500)
+        try:
+            shutil.copytree(path, server_dir, ignore=_mc_backup_ignore)
+        except Exception as e:
+            try:
+                shutil.rmtree(server_dir, ignore_errors=True)
+                os.rename(trash, server_dir)
+            except Exception:
+                pass
+            return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"ok": True, "restored": backup, "into": name})
+
+    # port into a brand new server
+    if not _mc_can_create(request):
+        return web.json_response({"error": "You can't create servers"}, status=401)
+    if not _mc_valid_server_name(into):
+        return web.json_response({"error": "Invalid new server name (letters, numbers, - _ only)"}, status=400)
+    if os.path.exists(os.path.join(MC_DIR, into)):
+        return web.json_response({"error": "That server name already exists"}, status=409)
+    try:
+        shutil.copytree(path, os.path.join(MC_DIR, into), ignore=_mc_backup_ignore)
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+    return web.json_response({"ok": True, "restored": backup, "into": into})
+
+
+async def mc_api_backup_delete(request):
+    data = await request.json()
+    name = data.get("name", "").strip()
+    backup = os.path.basename(data.get("backup", ""))
+    if not _mc_can(request, name, "backup"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if not _mc_valid_server_name(name):
+        return web.json_response({"error": "Invalid server name"}, status=400)
+    backup_dir = _mc_backup_group(name)
+    path = os.path.join(backup_dir, backup)
+    valid = (backup.startswith("backup") and backup[6:].isdigit()) or backup.endswith(".zip")
+    if not valid:
+        return web.json_response({"error": "Invalid backup"}, status=400)
+    if not os.path.exists(path):
+        return web.json_response({"error": "Backup not found"}, status=404)
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+    except OSError as e:
+        return web.json_response({"error": str(e)}, status=500)
+    return web.json_response({"ok": True})
 
 def _mc_find_jar(server_dir):
     for f in os.listdir(server_dir):
@@ -4611,6 +4769,13 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .console-header .actions .icon-upload:hover{background:rgba(88,101,242,.12);color:#b7c0ff}
 .console-header .actions .mods{border-color:rgba(88,101,242,.28);color:#7d85f0}
 .console-header .actions .mods:hover,.console-header .actions .mods.active{background:rgba(88,101,242,.14);border-color:rgba(88,101,242,.5)}
+.console-header .actions .backups{border-color:rgba(96,165,250,.3);color:#93c5fd}
+.console-header .actions .backups:hover,.console-header .actions .backups.active{background:rgba(96,165,250,.12);border-color:rgba(96,165,250,.5);color:#bfdbfe}
+.backups-panel{border-bottom:1px solid rgba(96,165,250,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:280px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+.backup-act{padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:rgba(255,255,255,.65);font-size:11px;cursor:pointer;font-family:inherit;transition:all .15s;white-space:nowrap}
+.backup-act:hover{background:rgba(255,255,255,.08);color:#fff}
+.backup-act.danger{border-color:rgba(239,68,68,.25);color:rgba(248,113,113,.8)}
+.backup-act.danger:hover{background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.5);color:#fca5a5}
 .console-header .actions .live{border-color:rgba(236,72,153,.32);color:#f472b6;background:rgba(236,72,153,.07);display:inline-flex;align-items:center;gap:7px}
 .console-header .actions .live:hover{background:rgba(236,72,153,.16);border-color:rgba(236,72,153,.5);color:#f9a8d4}
 .console-header .actions .live .live-dot{width:7px;height:7px;border-radius:50%;background:#ec4899;box-shadow:0 0 8px #ec4899;animation:blink 1.4s infinite}
@@ -4928,12 +5093,14 @@ function consoleShell(name){
   if(canPriv('players'))h+='<button class="people" onclick="openPeople()">People</button>';
   if(canPriv('access'))h+='<button class="access" onclick="openAccess()">Access</button>';
   if(canPriv('backup'))h+='<button class="backup" onclick="createBackup()">Backup</button>';
+  if(canPriv('backup'))h+='<button class="backups" id="backupsBtn" onclick="toggleBackups()">Backups</button>';
   if(canPriv('version'))h+='<button class="version" onclick="changeServerVersion()">Version</button>';
   if(canPriv('icon'))h+='<button class="icon-upload" onclick="document.getElementById(\'serverIconInput\').click()">Icon</button>';
   if(canPriv('delete'))h+='<button class="rename" onclick="renameServer()">Rename</button>';
   if(canPriv('delete'))h+='<button class="delete" onclick="deleteServer()">Delete</button>';
   h+='<input id="serverIconInput" type="file" accept="image/*" style="display:none" onchange="openIconCrop(this)"></div></div>';
   h+='<div class="mods-panel" id="modsPanel" style="display:none"></div>';
+  h+='<div class="backups-panel" id="backupsPanel" style="display:none"></div>';
   h+='<div class="console-output" id="consoleOutput"></div>';
   var canSend=canPriv('command');
   h+='<div class="console-input-wrap"><span class="prompt">&gt;</span><div class="cmd-box"><input type="text" id="cmdInput" placeholder="'+(canSend?'Type a command... (Tab autocomplete \u00b7 \u2191/\u2193 history)':'Command access not granted')+'" autocomplete="off" '+(canSend?'':'disabled')+' onkeydown="cmdKey(event)" oninput="cmdFilter()" onfocus="cmdFocus(true)" onblur="cmdFocus(false)"><div class="cmd-palette" id="cmdPalette"></div></div></div>';
@@ -4943,6 +5110,7 @@ function selectServer(name){
   activeServer=name;
   autoScroll=true;
   modsVisible=false;
+  backupsVisible=false;
   suggestLoaded=false;detectedCmds=[];buildDyn();mcKnownPlayers=[];
   cmdTabBase='';cmdTabIndex=-1;cmdTabCands=[];
   closeFiles();
@@ -5434,7 +5602,67 @@ function createBackup(){
   if(!confirm('Create a backup of '+activeServer+' now?'))return;
   fetch('/api/mc/backup',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer})}).then(function(r){return r.json()}).then(function(d){
     if(d.error){alert(d.error);return}
-    alert('Backup created: '+d.name);
+    toast('Backup created: '+d.backup);
+    if(backupsVisible)loadBackups();
+  });
+}
+var backupsVisible=false;
+function toggleBackups(){
+  backupsVisible=!backupsVisible;
+  var panel=document.getElementById('backupsPanel');
+  var btn=document.getElementById('backupsBtn');
+  if(!panel)return;
+  if(backupsVisible){panel.style.display='';if(btn)btn.classList.add('active');loadBackups()}
+  else{panel.style.display='none';if(btn)btn.classList.remove('active')}
+}
+function loadBackups(){
+  var panel=document.getElementById('backupsPanel');
+  if(!panel||!activeServer)return;
+  fetch('/api/mc/backups?name='+encodeURIComponent(activeServer),{credentials:'include'}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){panel.innerHTML='<div class="no-mods">'+escapeHtml(d.error)+'</div>';return}
+    var items=d.backups||[];
+    var h='<div class="mods-title"><span>Backups \u2014 '+escapeHtml(activeServer)+'</span><label onclick="createBackup()">+ New backup</label></div>';
+    if(!items.length)h+='<div class="no-mods">No backups yet. Every backup is a real folder \u2014 restore or port it any time.</div>';
+    items.forEach(function(b){
+      var when=new Date(b.created*1000).toLocaleString();
+      h+='<div class="mod-item"><div><div class="mod-name">'+escapeHtml(b.name)+(b.type==='zip'?' <span class="mod-size">(old zip)</span>':'')+'</div>'
+        +'<div class="mod-size">'+when+' \u00b7 '+formatSize(b.size)+'</div></div>'
+        +'<div style="display:flex;gap:6px;flex-shrink:0">'
+        +'<button class="backup-act" onclick="restoreBackup(\''+escapeAttr(b.name)+'\')">Restore</button>'
+        +'<button class="backup-act" onclick="portBackup(\''+escapeAttr(b.name)+'\')">Port As\u2026</button>'
+        +'<button class="backup-act" onclick="window.open(\'/api/mc/backup-download?name='+encodeURIComponent(activeServer)+'&file='+encodeURIComponent(b.name)+'\',\'_blank\')">Download</button>'
+        +'<button class="backup-act danger" onclick="deleteBackup(\''+escapeAttr(b.name)+'\')">Delete</button>'
+        +'</div></div>';
+    });
+    panel.innerHTML=h;
+  }).catch(function(){panel.innerHTML='<div class="no-mods">Could not load backups.</div>'});
+}
+function restoreBackup(backup){
+  if(!activeServer)return;
+  if(!confirm('Restore '+backup+'?\n\nThe CURRENT server files will be replaced. The old files are kept as an _old folder inside backups.'))return;
+  fetch('/api/mc/backup-restore',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer,backup:backup})}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){alert(d.error);return}
+    alert('Restored '+backup+'. Hit Start to play it.');
+    loadBackups();
+  });
+}
+function portBackup(backup){
+  if(!activeServer)return;
+  var target=prompt('Port '+backup+' into a new server named:',activeServer+'-'+backup);
+  if(!target)return;
+  fetch('/api/mc/backup-restore',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer,backup:backup,into:target})}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){alert(d.error);return}
+    alert('Ported into '+d.into+' \u2014 it now shows in the server list.');
+    loadServers();
+  });
+}
+function deleteBackup(backup){
+  if(!activeServer)return;
+  if(!confirm('Delete '+backup+' permanently?'))return;
+  fetch('/api/mc/backup-delete',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer,backup:backup})}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){alert(d.error);return}
+    toast('Deleted '+backup+'.');
+    loadBackups();
   });
 }
 var iconCrop={img:null,fileInput:null,scale:1,left:0,top:0,width:0,height:0,size:0,x:0,y:0,dragging:false,startX:0,startY:0,startCropX:0,startCropY:0};
@@ -7385,6 +7613,8 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_post("/api/mc/backup", mc_api_backup)
     app.router.add_get("/api/mc/backups", mc_api_backups)
     app.router.add_get("/api/mc/backup-download", mc_api_backup_download)
+    app.router.add_post("/api/mc/backup-restore", mc_api_backup_restore)
+    app.router.add_post("/api/mc/backup-delete", mc_api_backup_delete)
     app.router.add_get("/api/mc/servers", mc_api_servers)
     app.router.add_get("/api/mc/permissions", mc_api_permissions)
     app.router.add_post("/api/mc/permissions", mc_api_add_permission)
