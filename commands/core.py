@@ -4364,13 +4364,14 @@ async def mc_api_upload_mod(request):
     reader = await request.multipart()
     server_name = None
     server_dir = None
-    filename = None
-    temp_path = None
+    received = []          # {name, temp, size}
+    temp_paths = []
     max_size = 512 * 1024 * 1024
 
     def cleanup():
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+        for tp in temp_paths:
+            if os.path.exists(tp):
+                os.remove(tp)
 
     while True:
         part = await reader.next()
@@ -4388,11 +4389,16 @@ async def mc_api_upload_mod(request):
                 return web.json_response({"error": "Server not found"}, status=404)
         elif part.name == "file":
             if not server_dir:
-                return web.json_response({"error": "Send the server before the file"}, status=400)
+                return web.json_response({"error": "Send the server before the files"}, status=400)
             filename = os.path.basename(part.filename or "")
             if not filename or not filename.lower().endswith(".jar"):
-                return web.json_response({"error": "Only .jar files allowed"}, status=400)
+                cleanup()
+                return web.json_response({"error": f"Only .jar files allowed ({filename or '?'})"}, status=400)
+            if len(received) >= 50:
+                cleanup()
+                return web.json_response({"error": "Upload at most 50 mods at a time"}, status=400)
             temp_path = os.path.join(MC_DIR, f".mod-upload-{uuid.uuid4().hex}.tmp")
+            temp_paths.append(temp_path)
             total = 0
             try:
                 with open(temp_path, "wb") as temp_file:
@@ -4403,8 +4409,9 @@ async def mc_api_upload_mod(request):
                         total += len(chunk)
                         if total > max_size:
                             cleanup()
-                            return web.json_response({"error": "Mod must be smaller than 512 MB."}, status=400)
+                            return web.json_response({"error": "Each mod must be smaller than 512 MB."}, status=400)
                         temp_file.write(chunk)
+                received.append({"name": filename, "temp": temp_path, "size": total})
             except Exception:
                 cleanup()
                 raise
@@ -4414,23 +4421,32 @@ async def mc_api_upload_mod(request):
     if not server_dir:
         cleanup()
         return web.json_response({"error": "Server not found"}, status=404)
-    if not filename or not temp_path or not os.path.isfile(temp_path):
+    if not received:
         cleanup()
-        return web.json_response({"error": "No mod file"}, status=400)
+        return web.json_response({"error": "No mod files"}, status=400)
     mods_dir = _mc_resolve_server_path(server_dir, "mods")
-    dest = _mc_resolve_server_path(server_dir, _mc_join_rel_path("mods", filename))
-    if not mods_dir or not dest or (os.path.exists(mods_dir) and not os.path.isdir(mods_dir)):
+    if not mods_dir or (os.path.exists(mods_dir) and not os.path.isdir(mods_dir)):
         cleanup()
         return web.json_response({"error": "Invalid path"}, status=400)
     try:
         os.makedirs(mods_dir, exist_ok=True)
-        os.replace(temp_path, dest)
     except OSError as e:
         cleanup()
         return web.json_response({"error": str(e)}, status=500)
-    buf = mc_console_buffers.setdefault(server_name, [])
-    _mc_buf_push(server_name, f"[{time.strftime('%H:%M:%S')}] Mod installed: {filename}")
-    return web.json_response({"ok": True, "name": filename})
+    names = []
+    for item in received:
+        dest = _mc_resolve_server_path(server_dir, _mc_join_rel_path("mods", item["name"]))
+        if not dest:
+            cleanup()
+            return web.json_response({"error": f"Invalid mod name: {item['name']}"}, status=400)
+        try:
+            os.replace(item["temp"], dest)
+        except OSError as e:
+            cleanup()
+            return web.json_response({"error": str(e)}, status=500)
+        names.append(item["name"])
+        _mc_buf_push(server_name, f"[{time.strftime('%H:%M:%S')}] Mod installed: {item['name']}")
+    return web.json_response({"ok": True, "names": names, "name": names[-1]})
 
 
 async def mc_api_delete_mod(request):
@@ -4949,9 +4965,15 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .file-row .fname:hover{color:var(--mc-accent)}
 .file-row .fmeta{font-size:11px;color:var(--mc-faint);flex-shrink:0}
 .file-row .factions{display:flex;gap:5px;flex-shrink:0}
-.file-row .factions button,.file-row .factions a{padding:4px 8px;border-radius:6px;border:1px solid var(--mc-line);
-  background:rgba(255,255,255,.03);color:var(--mc-dim);font-size:11px;font-weight:600;text-decoration:none;cursor:pointer}
+.file-row .factions button,.file-row .factions a{padding:4px 8px;border-radius:6px;border:1px solid var(--mc-line);  background:rgba(255,255,255,.03);color:var(--mc-dim);font-size:11px;font-weight:600;text-decoration:none;cursor:pointer}
 .file-row .factions button:hover,.file-row .factions a:hover{color:#fff;border-color:var(--mc-accent-line)}
+.file-row .fcheck{width:16px;height:16px;accent-color:var(--mc-accent);cursor:pointer;flex-shrink:0}
+#filesSelBar{display:none;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 13px;border:1px solid var(--mc-accent-line);
+  background:rgba(0,220,120,.07);border-radius:10px}
+#filesSelBar span{font-size:12px;color:var(--mc-txt);font-weight:650}
+#filesSelBar button{padding:5px 12px;border-radius:7px;border:1px solid var(--mc-line);background:rgba(255,255,255,.05);
+  color:var(--mc-txt);font-size:12px;font-weight:600;font-family:inherit;cursor:pointer;transition:all .15s}
+#filesSelBar button:hover{background:rgba(255,255,255,.12);border-color:var(--mc-accent-line)}
 .file-editor{margin-top:6px;background:#0a0c11;border:1px solid var(--mc-line);border-radius:12px;padding:16px}
 .file-editor-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}
 .file-editor-head h3{color:#fff;font-size:14px;font-weight:650;word-break:break-all}
@@ -5178,7 +5200,6 @@ function consoleShell(name){
   if(canPriv('files'))h+='<button class="files" onclick="openFiles()">Folders</button>';
   if(canPriv('players'))h+='<button class="people" onclick="openPeople()">People</button>';
   if(canPriv('access'))h+='<button class="access" onclick="openAccess()">Access</button>';
-  if(canPriv('backup'))h+='<button class="backup" onclick="createBackup()">Backup</button>';
   if(canPriv('backup'))h+='<button class="backups" id="backupsBtn" onclick="toggleBackups()">Backups</button>';
   if(canPriv('version'))h+='<button class="version" onclick="changeServerVersion()">Version</button>';
   if(canPriv('version'))h+='<button class="shield" id="shieldBtn" onclick="toggleShield()">Shield</button>';
@@ -5258,7 +5279,7 @@ function loadMods(){
   fetch('/api/mc/mods?name='+encodeURIComponent(activeServer),{credentials:'include'}).then(function(r){return r.json()}).then(function(d){
     var panel=document.getElementById('modsPanel');if(!panel||d.error)return;
     var mods=d.mods||[];
-    var h='<div class="mods-title">Installed Mods ('+mods.length+')<label>Upload Mod<input type="file" accept=".jar" style="display:none" onchange="uploadMod(this)"></label></div>';
+    var h='<div class="mods-title">Installed Mods ('+mods.length+')<label>Upload Mods<input type="file" accept=".jar" multiple style="display:none" onchange="uploadMod(this)"></label></div>';
     if(mods.length===0){h+='<div class="no-mods">No mods installed</div>'}
     else{mods.forEach(function(m){
       h+='<div class="mod-item"><span class="mod-name">'+m.name+'<span class="mod-size">'+formatSize(m.size)+'</span></span><button class="mod-del" onclick="deleteMod(\''+m.name.replace(/'/g,"\\'")+'\')">Remove</button></div>'
@@ -5268,12 +5289,17 @@ function loadMods(){
 }
 function formatSize(b){if(b>1048576)return(b/1048576).toFixed(1)+'MB';return(b/1024).toFixed(0)+'KB'}
 function uploadMod(input){
-  var file=input.files[0];if(!file)return;
-  var fd=new FormData();fd.append('server',activeServer);fd.append('file',file);
+  if(!input||!input.files||!input.files.length)return;
+  var fd=new FormData();fd.append('server',activeServer);
+  Array.prototype.forEach.call(input.files,function(file){fd.append('file',file,file.name)});
+  var count=input.files.length;
+  toast('Uploading '+count+' mod'+(count===1?'':'s')+'...');
   fetch('/api/mc/upload-mod',{method:'POST',body:fd,credentials:'include'}).then(function(r){return r.json()}).then(function(d){
-    if(d.error){alert(d.error);return}loadMods();
-    var out=document.getElementById('consoleOutput');if(out)appendLine(out,'['+new Date().toTimeString().slice(0,8)+'] Mod installed: '+d.name,false);
-  });
+    input.value='';
+    if(d.error){alert(d.error);return}
+    toast('Installed '+(d.names||[]).length+' mod(s).');
+    loadMods();
+  }).catch(function(){input.value='';toast('Upload failed.','error')});
 }
 function deleteMod(mod){
   if(!confirm('Remove '+mod+'?'))return;
@@ -5905,6 +5931,7 @@ function loadFiles(path,after){
     filesPath=d.path||'';
     filesParentPath=d.parent||'';
     filesEntries=d.entries||[];
+    filesSelected={};
     renderFiles(d);
     if(typeof after==='function')after(d);
   });
@@ -5937,11 +5964,13 @@ function renderFiles(data){
   filesEntries.forEach(function(entry,index){
     var icon=entry.type==='dir'?'📁':entry.type==='link'?'🔗':'📄';
     var meta=entry.type==='dir'?'Folder':entry.type==='link'?'Link':formatSize(entry.size||0);
-    h+='<div class="file-row"><span class="ficon">'+icon+'</span><button class="fname" onclick="'+(entry.type==='dir'?'enterFolder('+index+')':'openFileEntry('+index+')')+'">'+escapeHtml(entry.name)+'</button><span class="fmeta">'+meta+'</span><span class="factions">';
+    var checked=filesSelected[entry.path]?' checked':'';
+    h+='<div class="file-row"><input type="checkbox" class="fcheck"'+checked+' onchange="toggleFileSel(\''+escapeAttr(entry.path)+'\',this.checked)"><span class="ficon">'+icon+'</span><button class="fname" onclick="'+(entry.type==='dir'?'enterFolder('+index+')':'openFileEntry('+index+')')+'">'+escapeHtml(entry.name)+'</button><span class="fmeta">'+meta+'</span><span class="factions">';
     if(entry.type==='file')h+='<a href="/api/mc/file-download?name='+encodeURIComponent(activeServer)+'&path='+encodeURIComponent(entry.path)+'">Download</a>';
     h+='<button onclick="renameFileEntry('+index+')">Rename</button><button onclick="deleteFileEntry('+index+')">Delete</button></span></div>';
   });
   list.innerHTML=h;
+  updateFilesSelBar();
 }
 function promptNewFolder(){
   var name=prompt('New folder name:');if(!name)return;
@@ -5992,6 +6021,42 @@ function deleteFileEntry(index){
     if(d.error){toast(d.error,'error');return}
     toast('Deleted.');loadFiles(filesPath);
   });
+}
+var filesSelected={};
+function toggleFileSel(path,checked){
+  if(checked)filesSelected[path]=true;else delete filesSelected[path];
+  updateFilesSelBar();
+}
+function updateFilesSelBar(){
+  var bar=document.getElementById('filesSelBar');if(!bar)return;
+  var paths=Object.keys(filesSelected);
+  if(!paths.length){bar.style.display='none';bar.innerHTML='';return}
+  bar.style.display='flex';
+  bar.innerHTML='<span>'+paths.length+' selected</span>'
+    +'<button onclick="deleteSelectedFiles()">Delete selected</button>'
+    +'<button onclick="downloadSelectedFiles()">Download as zip</button>'
+    +'<button onclick="clearFileSel()">Clear</button>';
+}
+function clearFileSel(){
+  filesSelected={};
+  updateFilesSelBar();
+  loadFiles(filesPath);
+}
+function deleteSelectedFiles(){
+  var paths=Object.keys(filesSelected);
+  if(!paths.length)return;
+  if(!confirm('Delete '+paths.length+' selected item(s) and everything inside them? This cannot be undone.'))return;
+  postJson('/api/mc/files/delete-many',{name:activeServer,paths:paths}).then(function(d){
+    if(d.error){toast(d.error,'error');return}
+    toast('Deleted '+d.deleted+' item(s).');
+    filesSelected={};
+    loadFiles(filesPath);
+  });
+}
+function downloadSelectedFiles(){
+  var paths=Object.keys(filesSelected);
+  if(!paths.length)return;
+  window.open('/api/mc/files/download-many?name='+encodeURIComponent(activeServer)+'&paths='+encodeURIComponent(paths.join('|')),'_blank');
 }
 function openFileEntry(index){
   var entry=filesEntries[index];if(!entry||entry.type==='dir')return;
@@ -6415,7 +6480,8 @@ function removeGlobalAccess(userId,scope){
       <label for="fileUploadInput">Upload files</label>
       <input id="fileUploadInput" type="file" multiple style="display:none" onchange="uploadFiles(this)">
     </div>
-    <p style="color:var(--mc-faint);font-size:11px;margin:0">Text and config files up to 2 MB can be edited in place; uploads are limited to 1 GB per file.</p>
+    <p style="color:var(--mc-faint);font-size:11px;margin:0">Text and config files up to 2 MB can be edited in place; uploads are limited to 1 GB per file. Tick the boxes to select multiple entries.</p>
+    <div id="filesSelBar"></div>
     <div class="files-list" id="filesList"></div>
     <div id="filesEditorWrap" style="display:none"></div>
   </div>
@@ -7195,6 +7261,89 @@ async def mc_api_upload_files(request):
         })
     return web.json_response({"ok": True, "files": written})
 
+
+def _mc_zip_paths(server_dir, rel_paths, dest_zip):
+    """Zip several files/folders of one server into a single archive."""
+    os.makedirs(os.path.dirname(dest_zip), exist_ok=True)
+    with zipfile.ZipFile(dest_zip + ".part", "w", zipfile.ZIP_DEFLATED) as archive:
+        for rel in rel_paths:
+            full = _mc_resolve_server_path(server_dir, rel)
+            if not full or not os.path.exists(full):
+                continue
+            if os.path.isdir(full):
+                for root, dirs, files in os.walk(full):
+                    dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+                    for f in files:
+                        fp = os.path.join(root, f)
+                        if os.path.isfile(fp):
+                            archive.write(fp, os.path.relpath(fp, server_dir))
+            elif os.path.isfile(full):
+                archive.write(full, os.path.relpath(full, server_dir))
+    os.replace(dest_zip + ".part", dest_zip)
+
+
+async def mc_api_files_delete_many(request):
+    data = await request.json()
+    name = str(data.get("name", "")).strip()
+    if not _mc_can(request, name, "files"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    server_dir = _mc_safe_server_dir(name)
+    if not server_dir:
+        return web.json_response({"error": "Server not found"}, status=404)
+    paths = data.get("paths") or []
+    if not isinstance(paths, list) or not paths or len(paths) > 200:
+        return web.json_response({"error": "Pick between 1 and 200 entries"}, status=400)
+    deleted = 0
+    for raw in paths:
+        rel = _mc_clean_rel_path(str(raw))
+        full = _mc_resolve_server_path(server_dir, rel) if rel is not None else None
+        if not full:
+            continue
+        try:
+            if os.path.isdir(full):
+                shutil.rmtree(full)
+            else:
+                os.remove(full)
+            deleted += 1
+        except OSError as e:
+            print(f"[MINECRAFT] Could not delete {full}: {e}")
+    return web.json_response({"ok": True, "deleted": deleted})
+
+
+async def mc_api_files_download_many(request):
+    name = request.query.get("name", "")
+    if not _mc_can(request, name, "files"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    server_dir = _mc_safe_server_dir(name)
+    if not server_dir:
+        return web.json_response({"error": "Server not found"}, status=404)
+    paths = []
+    for raw in request.query.get("paths", "").split("|"):
+        rel = _mc_clean_rel_path(raw)
+        if rel is not None and rel not in paths:
+            paths.append(rel)
+    if not paths or len(paths) > 200:
+        return web.json_response({"error": "Pick between 1 and 200 entries"}, status=400)
+    tmp_dir = os.path.join(MC_DIR, ".tmpdl")
+    os.makedirs(tmp_dir, exist_ok=True)
+    # drop stale downloads from earlier sessions
+    now = time.time()
+    try:
+        for old in os.listdir(tmp_dir):
+            p = os.path.join(tmp_dir, old)
+            if now - os.path.getmtime(p) > 3600:
+                os.remove(p)
+    except OSError:
+        pass
+    zip_path = os.path.join(tmp_dir, f"files-{uuid.uuid4().hex}.zip")
+    try:
+        await asyncio.to_thread(_mc_zip_paths, server_dir, paths, zip_path)
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+    return web.FileResponse(
+        zip_path,
+        headers={"Content-Disposition": f'attachment; filename="{name}-files.zip"'})
+
 async def mc_api_file_download(request):
     name = request.query.get("name", "")
     rel_path = _mc_clean_rel_path(request.query.get("path", ""))
@@ -7777,6 +7926,8 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_post("/api/mc/files/create", mc_api_create_file)
     app.router.add_post("/api/mc/files/rename", mc_api_rename_file)
     app.router.add_post("/api/mc/files/delete", mc_api_delete_file)
+    app.router.add_post("/api/mc/files/delete-many", mc_api_files_delete_many)
+    app.router.add_get("/api/mc/files/download-many", mc_api_files_download_many)
     app.router.add_post("/api/mc/files/upload", mc_api_upload_files)
     # Missing route: the archived/local pages still request /api/thumb for game icons.
     app.router.add_get("/api/thumb", handle_thumbnail)
