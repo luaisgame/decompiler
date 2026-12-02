@@ -2289,20 +2289,8 @@ def _mc_get_servers():
         path = os.path.join(MC_DIR, name)
         if os.path.isdir(path):
             running = name in mc_processes and mc_processes[name] is not None and mc_processes[name].returncode is None
-            loader = "fabric"
-            loader_file = os.path.join(path, ".loader")
-            if os.path.exists(loader_file):
-                with open(loader_file, "r") as f:
-                    loader = f.read().strip()
-            elif _mc_is_forge(path):
-                loader = "forge"
-            elif _mc_is_paper(path):
-                loader = "paper"
-            version = "auto"
-            version_file = os.path.join(path, ".mc_version")
-            if os.path.exists(version_file):
-                with open(version_file, "r") as f:
-                    version = f.read().strip() or "auto"
+            loader = _mc_loader_of(path)
+            version = _mc_version_of(path)
             servers.append({
                 "name": name,
                 "running": running,
@@ -2311,6 +2299,30 @@ def _mc_get_servers():
                 "icon": os.path.isfile(os.path.join(path, "server-icon.png")),
             })
     return servers
+
+def _mc_loader_of(path):
+    """Which loader a server folder declares (.loader wins over sniffing)."""
+    loader = "fabric"
+    loader_file = os.path.join(path, ".loader")
+    if os.path.exists(loader_file):
+        with open(loader_file, "r") as f:
+            loader = f.read().strip()
+    elif _mc_is_forge(path):
+        loader = "forge"
+    elif _mc_is_paper(path):
+        loader = "paper"
+    return loader
+
+
+def _mc_version_of(path):
+    """Selected Minecraft version for a server folder ('auto' when unset)."""
+    version = "auto"
+    version_file = os.path.join(path, ".mc_version")
+    if os.path.exists(version_file):
+        with open(version_file, "r") as f:
+            version = f.read().strip() or "auto"
+    return version
+
 
 def _mc_valid_server_name(name):
     """Server names double as directory names, so keep them to one safe segment."""
@@ -5091,6 +5103,7 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
   <a class="nav-link" href="https://storage.luaisgame.com/" target="_blank" rel="noopener">&#8592; Storage</a>
   <a class="nav-link" href="https://dm.luaisgame.com/" target="_blank" rel="noopener">💬 DM</a>
   <a class="nav-link" id="globalAccessBtn" href="#" style="display:none" onclick="openGlobalAccess();return false">Access</a>
+  <a class="nav-link" id="mcpBtn" href="#" style="display:none" onclick="openMcpToken();return false">AI&nbsp;MCP</a>
   <div class="user" id="userInfo"></div>
 </div>
 <div class="main">
@@ -5147,6 +5160,7 @@ async function checkAuth(){
   document.getElementById('userInfo').innerHTML=avatar+'<span class="name">'+userInfo.username+'</span>'+websiteLink;
   var createEl=document.getElementById('createServer');if(createEl)createEl.style.display=(userInfo.mc_create||userInfo.mc_admin)?'':'none';
   var accessEl=document.getElementById('globalAccessBtn');if(accessEl)accessEl.style.display=userInfo.mc_admin?'':'none';
+  var mcpEl=document.getElementById('mcpBtn');if(mcpEl)mcpEl.style.display=userInfo.mc_owner?'':'none';
   return true;
 }
  function loadServers(after){
@@ -6554,6 +6568,19 @@ function removeGlobalAccess(userId,scope){
   </div>
 </div>
 
+<div class="modal-overlay" id="mcpModal">
+  <div class="modal-card" style="width:min(560px,100%)">
+    <h3>AI&nbsp;MCP access</h3>
+    <p>Owner-only. A bearer token lets an AI client (Claude, Cursor, ...) control this panel over MCP. The token stops working the moment you are no longer the owner.</p>
+    <div id="mcpTokenBody" style="margin-bottom:18px"></div>
+    <div class="modal-actions">
+      <button id="mcpRevokeBtn" class="confirm-danger" onclick="mcpRevokeToken()" style="display:none">Revoke</button>
+      <button onclick="closeMcpToken()">Close</button>
+      <button class="confirm-ok" id="mcpMintBtn" onclick="mcpMintToken()">Generate token</button>
+    </div>
+  </div>
+</div>
+
 <div class="ss-pip" id="ssPip" onclick="openSS()" title="Open live view">
   <img id="ssPipImg" alt="PC screen">
   <div class="ss-pip-bar">
@@ -6611,6 +6638,64 @@ function confirmDialog(title,text,danger){
   });
 }
 function confirmResolveFn(v){if(confirmResolve)confirmResolve(v)}
+
+/* ============ AI MCP (owner-only token) ============ */
+function openMcpToken(){
+  if(!userInfo||!userInfo.mc_owner){toast('Owner only.','error');return}
+  document.getElementById('mcpModal').classList.add('open');
+  loadMcpToken();
+}
+function closeMcpToken(){document.getElementById('mcpModal').classList.remove('open')}
+function mcpField(label,value,mono){
+  return '<div style="margin-bottom:10px"><div style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:rgba(255,255,255,.4);margin-bottom:4px">'+escapeHtml(label)+'</div>'
+    +'<div style="display:flex;gap:8px;align-items:center"><input id="'+(mono==='token'?'mcpTokenInput':'mcpEndpointInput')+'" readonly value="'+escapeAttr(value||'')+'" style="flex:1;background:rgba(255,255,255,.04);border:1px solid var(--mc-line);border-radius:8px;padding:8px 10px;color:#fff;font-size:12.5px;font-family:ui-monospace,Menlo,Consolas,monospace">'
+    +'<button onclick="mcpCopy(\''+(mono==='token'?'mcpTokenInput':'mcpEndpointInput')+'\')" style="background:rgba(255,255,255,.06);border:1px solid var(--mc-line);border-radius:8px;padding:8px 12px;color:#fff;font-size:12px;font-weight:600;cursor:pointer">Copy</button></div></div>';
+}
+function mcpCopy(id){
+  var el=document.getElementById(id);if(!el)return;
+  el.select();el.setSelectionRange(0,99999);
+  var done=function(){toast('Copied.','ok')};
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(el.value).then(done,function(){document.execCommand('copy');done()})}
+  else{try{document.execCommand('copy')}catch(e){}done()}
+}
+function loadMcpToken(){
+  var body=document.getElementById('mcpTokenBody');
+  fetch('/api/mcp/token',{credentials:'include'}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){body.innerHTML='<div class="no-mods">'+escapeHtml(d.error)+'</div>';return}
+    var h='';
+    if(d.exists){
+      h+=mcpField('Endpoint',d.endpoint);
+      h+=mcpField('Bearer token',d.token,'token');
+      h+='<div style="font-size:12px;color:var(--mc-dim);line-height:1.6">Minted '+new Date(d.created*1000).toLocaleString()+' &middot; one token at a time.</div>';
+      h+='<div style="font-size:12px;color:var(--mc-dim);line-height:1.6;margin-top:8px">Add it to your client as an <b>HTTP</b> server at the endpoint above, with header <code style="color:#86efac">Authorization: Bearer &lt;token&gt;</code>.</div>';
+    }else{
+      h+='<div style="font-size:13px;color:var(--mc-dim);line-height:1.6">No token yet. Generate one to let an AI client connect &mdash; you are the only account that can do this.</div>';
+    }
+    body.innerHTML=h;
+    document.getElementById('mcpMintBtn').textContent=d.exists?'Rotate token':'Generate token';
+    document.getElementById('mcpRevokeBtn').style.display=d.exists?'':'none';
+  }).catch(function(){body.innerHTML='<div class="no-mods">Could not load token status.</div>'});
+}
+function mcpMintToken(){
+  var btn=document.getElementById('mcpMintBtn');btn.disabled=true;
+  fetch('/api/mcp/token',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({})})
+    .then(function(r){return r.json()}).then(function(d){
+      btn.disabled=false;
+      if(d.error){toast(d.error,'error');return}
+      toast(d.rotated?'Token rotated.':'Token created.','ok');
+      loadMcpToken();
+    }).catch(function(){btn.disabled=false;toast('Request failed.','error')});
+}
+function mcpRevokeToken(){
+  confirmDialog('Revoke MCP token?','AI clients will lose access immediately. You can generate a new one later.',true).then(function(ok){
+    if(!ok)return;
+    fetch('/api/mcp/token',{method:'DELETE',credentials:'include'}).then(function(r){return r.json()}).then(function(d){
+      if(d.error){toast(d.error,'error');return}
+      toast('Token revoked.','ok');
+      loadMcpToken();
+    }).catch(function(){toast('Request failed.','error')});
+  });
+}
 
 /* ============ SCREENSHARE ============ */
 var ssWS=null,ssViewing=false,ssControl=false,ssOpen=false,ssReconTimer=null,ssIdleTimer=null,ssQueue=[],ssCanControl=null,ssPingTimer=null;
@@ -7980,6 +8065,9 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_post("/api/mc/files/delete-many", mc_api_files_delete_many)
     app.router.add_get("/api/mc/files/download-many", mc_api_files_download_many)
     app.router.add_post("/api/mc/files/upload", mc_api_upload_files)
+    # MCP: owner-minted bearer token -> AI clients drive the panel over JSON-RPC.
+    from . import mcp_server as _mcp_server
+    _mcp_server.register(app)
     # Missing route: the archived/local pages still request /api/thumb for game icons.
     app.router.add_get("/api/thumb", handle_thumbnail)
     # Asset pack pages + downloads (must come before the catch-all below).

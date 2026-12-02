@@ -43,6 +43,7 @@ FILES = [
     "commands/modbot/purge.py",
     "commands/modbot/help.py",
     "commands/mc_suggest_data.py",
+    "commands/mcp_server.py",
     "commands/support.py",
     "commands/dm/__init__.py",
     "commands/dm/db.py",
