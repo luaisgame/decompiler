@@ -4656,28 +4656,28 @@ button:disabled{opacity:.5;cursor:not-allowed}
   padding:12px 20px;flex-shrink:0;max-height:200px;overflow-y:auto;
   backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)
 }
-.mods-panel .mods-title{font-size:12px;color:rgba(255,255,255,.4);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between}
-.mods-panel .mods-title label{
+.mods-panel .mods-title,.backups-panel .mods-title,.shield-panel .mods-title{font-size:12px;color:rgba(255,255,255,.4);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.mods-panel .mods-title label,.backups-panel .mods-title label,.shield-panel .mods-title label{
   padding:4px 10px;border-radius:6px;border:1px solid rgba(88,101,242,.25);
   background:rgba(88,101,242,.05);color:#5865f2;font-size:11px;cursor:pointer;
   font-family:inherit;transition:all .2s;font-weight:500;text-transform:none;letter-spacing:0
 }
-.mods-panel .mods-title label:hover{background:rgba(88,101,242,.1);border-color:rgba(88,101,242,.4)}
-.mods-panel .mod-item{
+.mods-panel .mods-title label:hover,.backups-panel .mods-title label:hover,.shield-panel .mods-title label:hover{background:rgba(88,101,242,.1);border-color:rgba(88,101,242,.4)}
+.mods-panel .mod-item,.backups-panel .mod-item,.shield-panel .mod-item{
   display:flex;align-items:center;justify-content:space-between;
   padding:6px 10px;border-radius:6px;margin-bottom:2px;
   transition:background .15s;border:1px solid transparent
 }
-.mods-panel .mod-item:hover{background:rgba(255,255,255,.03);border-color:rgba(255,255,255,.04)}
-.mods-panel .mod-item .mod-name{font-size:12px;color:rgba(255,255,255,.7)}
-.mods-panel .mod-item .mod-size{font-size:11px;color:rgba(255,255,255,.25);margin-left:8px}
+.mods-panel .mod-item:hover,.backups-panel .mod-item:hover,.shield-panel .mod-item:hover{background:rgba(255,255,255,.03);border-color:rgba(255,255,255,.04)}
+.mods-panel .mod-item .mod-name,.backups-panel .mod-item .mod-name,.shield-panel .mod-item .mod-name{font-size:12px;color:rgba(255,255,255,.7)}
+.mods-panel .mod-item .mod-size,.backups-panel .mod-item .mod-size,.shield-panel .mod-item .mod-size{font-size:11px;color:rgba(255,255,255,.25);margin-left:8px}
 .mods-panel .mod-item .mod-del{
   padding:2px 8px;border-radius:4px;border:1px solid rgba(239,68,68,.2);
   background:transparent;color:rgba(239,68,68,.5);font-size:10px;cursor:pointer;
   font-family:inherit;transition:all .2s
 }
 .mods-panel .mod-item .mod-del:hover{background:rgba(239,68,68,.1);color:#ef4444;border-color:rgba(239,68,68,.4)}
-.mods-panel .no-mods{font-size:12px;color:rgba(255,255,255,.2);padding:8px 0}
+.mods-panel .no-mods,.backups-panel .no-mods,.shield-panel .no-mods{font-size:12px;color:rgba(255,255,255,.2);padding:8px 0}
 .console-output{
   flex:1;overflow-y:auto;padding:12px 20px;font-size:12.5px;line-height:1.7;
   color:rgba(255,255,255,.65);white-space:pre-wrap;word-break:break-all;
@@ -4886,18 +4886,18 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 /* mods panel */
 .mods-panel{background:rgba(10,11,16,.9);border-bottom:1px solid rgba(88,101,242,.1);padding:14px 20px;max-height:220px;
   backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
-.mods-panel .mods-title{font-size:11px;color:var(--mc-faint);text-transform:uppercase;letter-spacing:1.1px;margin-bottom:10px}
-.mods-panel .mods-title label{padding:5px 11px;border-radius:7px;border:1px solid rgba(88,101,242,.3);background:rgba(88,101,242,.06);
-  color:#7d85f0;font-size:11px;font-weight:600;text-transform:none;letter-spacing:0;transition:all .16s}
-.mods-panel .mods-title label:hover{background:rgba(88,101,242,.14);border-color:rgba(88,101,242,.5)}
-.mods-panel .mod-item{padding:8px 11px;border-radius:8px;margin-bottom:3px;border:1px solid transparent;transition:all .15s}
-.mods-panel .mod-item:hover{background:rgba(255,255,255,.03);border-color:var(--mc-line-soft)}
-.mods-panel .mod-item .mod-name{font-size:12.5px;color:rgba(255,255,255,.78)}
-.mods-panel .mod-item .mod-size{font-size:11px;color:var(--mc-faint);margin-left:9px}
+.mods-panel .mods-title,.backups-panel .mods-title,.shield-panel .mods-title{font-size:11px;color:var(--mc-faint);text-transform:uppercase;letter-spacing:1.1px;margin-bottom:10px}
+.mods-panel .mods-title label,.backups-panel .mods-title label,.shield-panel .mods-title label{padding:5px 11px;border-radius:7px;border:1px solid rgba(88,101,242,.3);background:rgba(88,101,242,.06);
+  color:#7d85f0;font-size:11px;font-weight:600;text-transform:none;letter-spacing:0;transition:all .16s;cursor:pointer;font-family:inherit}
+.mods-panel .mods-title label:hover,.backups-panel .mods-title label:hover,.shield-panel .mods-title label:hover{background:rgba(88,101,242,.14);border-color:rgba(88,101,242,.5)}
+.mods-panel .mod-item,.backups-panel .mod-item,.shield-panel .mod-item{padding:8px 11px;border-radius:8px;margin-bottom:3px;border:1px solid transparent;transition:all .15s}
+.mods-panel .mod-item:hover,.backups-panel .mod-item:hover,.shield-panel .mod-item:hover{background:rgba(255,255,255,.03);border-color:var(--mc-line-soft)}
+.mods-panel .mod-item .mod-name,.backups-panel .mod-item .mod-name,.shield-panel .mod-item .mod-name{font-size:12.5px;color:rgba(255,255,255,.78)}
+.mods-panel .mod-item .mod-size,.backups-panel .mod-item .mod-size,.shield-panel .mod-item .mod-size{font-size:11px;color:var(--mc-faint);margin-left:9px}
 .mods-panel .mod-item .mod-del{padding:3px 9px;border-radius:6px;border:1px solid rgba(239,68,68,.24);background:transparent;
   color:rgba(239,68,68,.6);font-size:10.5px;font-weight:600;transition:all .16s}
 .mods-panel .mod-item .mod-del:hover{background:rgba(239,68,68,.14);color:#f87171;border-color:rgba(239,68,68,.5)}
-.mods-panel .no-mods{font-size:12px;color:var(--mc-faint);padding:8px 0}
+.mods-panel .no-mods,.backups-panel .no-mods,.shield-panel .no-mods{font-size:12px;color:var(--mc-faint);padding:8px 0}
 
 /* console output + input */
 .console-output{padding:14px 20px;font-size:12.5px;line-height:1.75;color:rgba(255,255,255,.66);
