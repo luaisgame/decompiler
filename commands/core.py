@@ -4958,8 +4958,10 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .files-toolbar .primary{background:rgba(0,220,120,.12);border-color:var(--mc-accent-line);color:var(--mc-accent)}
 .files-list{display:flex;flex-direction:column;gap:6px}
 .file-row{display:flex;align-items:center;gap:10px;padding:9px 12px;background:rgba(255,255,255,.025);
-  border:1px solid var(--mc-line);border-radius:9px}
+  border:1px solid var(--mc-line);border-radius:9px;cursor:pointer;transition:background .12s,border-color .12s}
 .file-row:hover{background:rgba(255,255,255,.05)}
+.file-row.sel{background:rgba(88,101,242,.14);border-color:rgba(88,101,242,.5)}
+.file-row.sel .fname{color:#c7cbff}
 .file-row .ficon{width:20px;text-align:center;font-size:14px;flex-shrink:0}
 .file-row .fname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--mc-txt);font-size:13px;background:none;border:0;text-align:left;padding:0;cursor:pointer}
 .file-row .fname:hover{color:var(--mc-accent)}
@@ -5932,6 +5934,7 @@ function loadFiles(path,after){
     filesParentPath=d.parent||'';
     filesEntries=d.entries||[];
     filesSelected={};
+    filesLastIndex=-1;
     renderFiles(d);
     if(typeof after==='function')after(d);
   });
@@ -5958,14 +5961,15 @@ function renderFiles(data){
   if(crumbEl)crumbEl.innerHTML=crumb;
   var list=document.getElementById('filesList');
   if(!list)return;
-  if(!filesEntries.length){list.innerHTML='<div class="ban-empty" style="padding:18px">This folder is empty.</div>';return}
+  if(!filesEntries.length){list.innerHTML='<div class="ban-empty" style="padding:18px">This folder is empty.</div>';updateFilesSelBar();return}
   var h='';
   if(data.path)h+='<div class="file-row"><span class="ficon">↰</span><button class="fname" onclick="loadFilesParent()">..</button><span class="fmeta">Parent folder</span></div>';
   filesEntries.forEach(function(entry,index){
     var icon=entry.type==='dir'?'📁':entry.type==='link'?'🔗':'📄';
     var meta=entry.type==='dir'?'Folder':entry.type==='link'?'Link':formatSize(entry.size||0);
     var checked=filesSelected[entry.path]?' checked':'';
-    h+='<div class="file-row"><input type="checkbox" class="fcheck"'+checked+' onchange="toggleFileSel(\''+escapeAttr(entry.path)+'\',this.checked)"><span class="ficon">'+icon+'</span><button class="fname" onclick="'+(entry.type==='dir'?'enterFolder('+index+')':'openFileEntry('+index+')')+'">'+escapeHtml(entry.name)+'</button><span class="fmeta">'+meta+'</span><span class="factions">';
+    var selCls=filesSelected[entry.path]?' sel':'';
+    h+='<div class="file-row'+selCls+'" data-path="'+escapeAttr(entry.path)+'" onclick="rowFileClick(event,'+index+')"><input type="checkbox" class="fcheck"'+checked+' onclick="event.stopPropagation()" onchange="toggleFileSel(\''+escapeAttr(entry.path)+'\',this.checked)"><span class="ficon">'+icon+'</span><button class="fname" onclick="'+(entry.type==='dir'?'enterFolder('+index+')':'openFileEntry('+index+')')+'">'+escapeHtml(entry.name)+'</button><span class="fmeta">'+meta+'</span><span class="factions">';
     if(entry.type==='file')h+='<a href="/api/mc/file-download?name='+encodeURIComponent(activeServer)+'&path='+encodeURIComponent(entry.path)+'">Download</a>';
     h+='<button onclick="renameFileEntry('+index+')">Rename</button><button onclick="deleteFileEntry('+index+')">Delete</button></span></div>';
   });
@@ -6022,25 +6026,65 @@ function deleteFileEntry(index){
     toast('Deleted.');loadFiles(filesPath);
   });
 }
-var filesSelected={};
+var filesSelected={},filesLastIndex=-1;
+function rowFileClick(event,index){
+  var entry=filesEntries[index];if(!entry)return;
+  // buttons/links inside the row keep their own handlers
+  if(event.target.closest('button,a,input'))return;
+  if(event.shiftKey&&filesLastIndex>=0){
+    var a=Math.min(filesLastIndex,index),b=Math.max(filesLastIndex,index);
+    var turnOn=!filesSelected[entry.path];
+    for(var i=a;i<=b;i++){
+      var e=filesEntries[i];if(!e)continue;
+      if(turnOn)filesSelected[e.path]=true;else delete filesSelected[e.path];
+    }
+  }else{
+    if(filesSelected[entry.path])delete filesSelected[entry.path];
+    else filesSelected[entry.path]=true;
+    filesLastIndex=index;
+  }
+  refreshFilesSel();
+}
 function toggleFileSel(path,checked){
   if(checked)filesSelected[path]=true;else delete filesSelected[path];
+  refreshFilesSel();
+}
+function refreshFilesSel(){
+  var rows=document.querySelectorAll('#filesList .file-row[data-path]');
+  Array.prototype.forEach.call(rows,function(row){
+    var on=!!filesSelected[row.getAttribute('data-path')];
+    row.classList.toggle('sel',on);
+    var cb=row.querySelector('.fcheck');
+    if(cb)cb.checked=on;
+  });
   updateFilesSelBar();
+}
+function selectAllFiles(){
+  var allOn=filesEntries.length>0&&filesEntries.every(function(e){return filesSelected[e.path]});
+  filesEntries.forEach(function(e){if(allOn)delete filesSelected[e.path];else filesSelected[e.path]=true});
+  filesLastIndex=-1;
+  refreshFilesSel();
 }
 function updateFilesSelBar(){
   var bar=document.getElementById('filesSelBar');if(!bar)return;
   var paths=Object.keys(filesSelected);
-  if(!paths.length){bar.style.display='none';bar.innerHTML='';return}
+  if(!filesEntries.length){bar.style.display='none';bar.innerHTML='';return}
   bar.style.display='flex';
-  bar.innerHTML='<span>'+paths.length+' selected</span>'
-    +'<button onclick="deleteSelectedFiles()">Delete selected</button>'
-    +'<button onclick="downloadSelectedFiles()">Download as zip</button>'
+  if(!paths.length){
+    bar.innerHTML='<span style="color:var(--mc-faint);font-weight:500">Click a row to select &middot; Shift+click for a range</span>'
+      +'<button onclick="selectAllFiles()">Select all</button>';
+    return;
+  }
+  bar.innerHTML='<span>'+paths.length+' of '+filesEntries.length+' selected</span>'
+    +'<button onclick="selectAllFiles()">'+(paths.length>=filesEntries.length?'Deselect all':'Select all')+'</button>'
+    +'<button onclick="deleteSelectedFiles()">Delete</button>'
+    +'<button onclick="downloadSelectedFiles()">Download zip</button>'
     +'<button onclick="clearFileSel()">Clear</button>';
 }
 function clearFileSel(){
   filesSelected={};
-  updateFilesSelBar();
-  loadFiles(filesPath);
+  filesLastIndex=-1;
+  refreshFilesSel();
 }
 function deleteSelectedFiles(){
   var paths=Object.keys(filesSelected);
@@ -6050,6 +6094,7 @@ function deleteSelectedFiles(){
     if(d.error){toast(d.error,'error');return}
     toast('Deleted '+d.deleted+' item(s).');
     filesSelected={};
+    filesLastIndex=-1;
     loadFiles(filesPath);
   });
 }
@@ -6058,6 +6103,12 @@ function downloadSelectedFiles(){
   if(!paths.length)return;
   window.open('/api/mc/files/download-many?name='+encodeURIComponent(activeServer)+'&paths='+encodeURIComponent(paths.join('|')),'_blank');
 }
+document.addEventListener('keydown',function(e){
+  if(e.key!=='Escape')return;
+  var panel=document.getElementById('filesPanel');
+  if(!panel||panel.style.display==='none')return;
+  if(Object.keys(filesSelected).length){e.stopPropagation();clearFileSel()}
+});
 function openFileEntry(index){
   var entry=filesEntries[index];if(!entry||entry.type==='dir')return;
   fetch('/api/mc/file?name='+encodeURIComponent(activeServer)+'&path='+encodeURIComponent(entry.path),{credentials:'include'}).then(function(r){return r.json()}).then(function(d){
