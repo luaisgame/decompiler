@@ -4333,10 +4333,10 @@ async def mc_api_create(request):
 
 async def mc_api_tunnel(request):
     """GET/POST/DELETE /api/mc/tunnel - manage a server's playit tunnel."""
-    name = request.query.get("name", "") if request.method == "GET" else ""
-    if not _mc_can(request, name, "version"):
-        return web.json_response({"error": "unauthorized"}, status=401)
     if request.method == "GET":
+        name = request.query.get("name", "")
+        if not _mc_can(request, name, "version"):
+            return web.json_response({"error": "unauthorized"}, status=401)
         server_dir = _mc_safe_server_dir(name)
         if not server_dir:
             return web.json_response({"error": "Server not found"}, status=404)
@@ -4352,7 +4352,9 @@ async def mc_api_tunnel(request):
         return web.json_response({"exists": bool(state), **(state or {})})
 
     data = await request.json()
-    name = data.get("name", "").strip()
+    if not isinstance(data, dict):
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+    name = str(data.get("name") or "").strip()
     if not _mc_can(request, name, "version"):
         return web.json_response({"error": "unauthorized"}, status=401)
     server_dir = _mc_safe_server_dir(name)
@@ -4392,6 +4394,70 @@ async def mc_api_tunnel(request):
         print(f"[TUNNEL] failed for {name}: {e}")
         return web.json_response({"error": str(e)}, status=400)
     return web.json_response({"ok": True, "tunnel": new_state})
+
+
+async def mc_api_svc_tunnel(request):
+    """Manage a Simple Voice Chat UDP tunnel for one Minecraft server."""
+    if request.method == "GET":
+        name = request.query.get("name", "")
+        if not _mc_can(request, name, "version"):
+            return web.json_response({"error": "unauthorized"}, status=401)
+    else:
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        if not isinstance(data, dict):
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        name = str(data.get("name") or "").strip()
+        if not _mc_can(request, name, "version"):
+            return web.json_response({"error": "unauthorized"}, status=401)
+    server_dir = _mc_safe_server_dir(name)
+    if not server_dir:
+        return web.json_response({"error": "Server not found"}, status=404)
+    from . import playit_setup
+
+    if request.method == "GET":
+        config_path = playit_setup.voicechat_config_path(server_dir)
+        if not config_path:
+            return web.json_response({"installed": False, "exists": False})
+        try:
+            voice = await asyncio.to_thread(
+                playit_setup.adopt_existing_voice_tunnel, server_dir, name)
+        except Exception as exc:
+            print(f"[SVC] tunnel discovery failed for {name}: {exc}")
+            state = playit_setup.load_state(server_dir) or {}
+            voice = state.get("voice")
+            return web.json_response({
+                "installed": True,
+                "exists": bool(voice),
+                "error": str(exc),
+                **(voice if isinstance(voice, dict) else {}),
+            })
+        return web.json_response({"installed": True, "exists": bool(voice), **(voice or {})})
+
+    if request.method == "DELETE":
+        try:
+            await asyncio.to_thread(playit_setup.remove_voice_tunnel, server_dir)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"ok": True})
+
+    tunnel_name = str(data.get("tunnel_name") or "").strip()
+    if tunnel_name and (
+        len(tunnel_name) < 3
+        or len(tunnel_name) > 60
+        or not tunnel_name.isascii()
+        or not all(c.isalnum() or c in " _-" for c in tunnel_name)
+    ):
+        return web.json_response({"error": "Tunnel name must be 3-60 ASCII letters, numbers, spaces, _ or -"}, status=400)
+    try:
+        voice = await asyncio.to_thread(
+            playit_setup.setup_voice_tunnel, server_dir, name, tunnel_name or None)
+    except Exception as exc:
+        print(f"[SVC] tunnel setup failed for {name}: {exc}")
+        return web.json_response({"error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "voice": voice})
 
 
 async def mc_api_stop(request):
@@ -5087,6 +5153,8 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .tunnel-field input:focus{border-color:rgba(167,139,250,.45)}
 .tunnel-domain-select{padding:8px 10px;border-radius:8px;border:1px solid var(--mc-line);background:#12151d;color:#fff;font-size:12px}
 .tunnel-domain-select option{background:#12151d;color:#fff}
+.svc-tunnel-panel{margin-top:10px;padding-top:10px;border-top:1px solid rgba(45,212,191,.16)}
+.svc-tunnel-panel .mods-title{color:#5eead4}
 .shield-panel{border-bottom:1px solid rgba(34,211,238,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:240px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .backups-panel{border-bottom:1px solid rgba(96,165,250,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:280px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .backup-act{padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:rgba(255,255,255,.65);font-size:11px;cursor:pointer;font-family:inherit;transition:all .15s;white-space:nowrap}
@@ -6230,7 +6298,32 @@ function loadTunnel(){
       +(d.exists?'<button class="backup-act danger" onclick="removeTunnel()">Remove</button>':'')
       +'</div>'
       +'<div class="no-mods">'+dnsNote+'</div>';
+    loadSvcTunnel();
   }).catch(function(){panel.innerHTML='<div class="no-mods">Could not load tunnel settings.</div>'});
+}
+function loadSvcTunnel(){
+  var panel=document.getElementById('tunnelPanel');
+  if(!panel||!activeServer)return;
+  var server=activeServer;
+  fetch('/api/mc/svc?name='+encodeURIComponent(server),{credentials:'include'}).then(function(r){return r.json()}).then(function(d){
+    if(server!==activeServer||!panel)return;
+    var status=d.installed
+      ?(d.exists
+        ?'<span style="color:#86efac">UDP ready \u2014 <b>'+escapeHtml(d.voice_host||d.address||'')+'</b> <span style="color:rgba(255,255,255,.35)">(local port '+escapeHtml(String(d.local_port||'') )+')</span></span>'
+        :'<span style="color:#fbbf24">Simple Voice Chat is installed; no UDP tunnel yet.</span>')
+      :'<span style="color:rgba(255,255,255,.55)">Simple Voice Chat config not found. Install the mod/plugin and start the server once first.</span>';
+    var h='<div class="svc-tunnel-panel"><div class="mods-title"><span>Simple Voice Chat · UDP</span></div>'
+      +'<div class="no-mods" style="margin-bottom:8px">'+status+'</div>';
+    if(d.installed){
+      h+='<div class="mod-item tunnel-settings-row">'
+        +'<label class="tunnel-field">SVC tunnel name<input type="text" id="svcTunnelName" maxlength="60" placeholder="Server Voice" value="'+escapeAttr(d.playit_name||activeServer+' Voice')+'"></label>'
+        +'<button class="backup-act" onclick="setSvcTunnel()">'+(d.exists?'Save SVC tunnel':'Create UDP tunnel')+'</button>'
+        +(d.exists?'<button class="backup-act danger" onclick="removeSvcTunnel()">Remove UDP tunnel</button>':'')
+        +'</div>'
+        +'<div class="no-mods">Voice packets use UDP. The Playit address is written to <code>voicechat-server.properties</code> as <code>voice_host</code>.</div>';
+    }
+    panel.insertAdjacentHTML('beforeend',h+'</div>');
+  }).catch(function(){});
 }
 function setTunnel(){
   var sub=(document.getElementById('tunnelSub')||{}).value||'';
@@ -6240,6 +6333,24 @@ function setTunnel(){
     if(d.error){alert(d.error);return}
     toast('Tunnel saved \u2014 players join via '+(d.tunnel&&d.tunnel.address));
     loadTunnel();
+  });
+}
+function setSvcTunnel(){
+  var tunnelName=((document.getElementById('svcTunnelName')||{}).value||activeServer+' Voice').trim();
+  fetch('/api/mc/svc',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer,tunnel_name:tunnelName})}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){alert(d.error);return}
+    toast('Simple Voice Chat UDP ready \u2014 '+(d.voice&&d.voice.voice_host||''));
+    loadTunnel();
+  });
+}
+function removeSvcTunnel(){
+  confirmDialog('Remove Simple Voice Chat tunnel?','This removes only the UDP voice tunnel. Java gameplay remains available.',true).then(function(ok){
+    if(!ok)return;
+    fetch('/api/mc/svc',{method:'DELETE',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer})}).then(function(r){return r.json()}).then(function(d){
+      if(d.error){alert(d.error);return}
+      toast('Simple Voice Chat UDP tunnel removed.');
+      loadTunnel();
+    });
   });
 }
 function removeTunnel(){
@@ -8454,6 +8565,9 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_get("/api/mc/tunnel", mc_api_tunnel)
     app.router.add_post("/api/mc/tunnel", mc_api_tunnel)
     app.router.add_delete("/api/mc/tunnel", mc_api_tunnel)
+    app.router.add_get("/api/mc/svc", mc_api_svc_tunnel)
+    app.router.add_post("/api/mc/svc", mc_api_svc_tunnel)
+    app.router.add_delete("/api/mc/svc", mc_api_svc_tunnel)
     app.router.add_get("/api/mc/servers", mc_api_servers)
     app.router.add_get("/api/mc/permissions", mc_api_permissions)
     app.router.add_post("/api/mc/permissions", mc_api_add_permission)

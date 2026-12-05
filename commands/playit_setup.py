@@ -362,8 +362,11 @@ def playit_rename_tunnel(tunnel_id, name):
     return safe_name
 
 
-def playit_create_tunnel(name, local_port):
-    """Create a minecraft-java tunnel -> 127.0.0.1:<local_port>. Returns tunnel id."""
+def playit_create_tunnel(name, local_port, port_type="tcp", software_description="Minecraft"):
+    """Create a Playit raw-port tunnel -> 127.0.0.1:<local_port>."""
+    port_type = str(port_type or "tcp").lower()
+    if port_type not in ("tcp", "udp", "both"):
+        raise TunnelError("Playit port type must be tcp, udp or both")
     session = _playit_session()
     if not session:
         raise TunnelError("No Playit session is available")
@@ -375,7 +378,8 @@ def playit_create_tunnel(name, local_port):
     payload = {
         "name": safe_name,
         "protocol": {"type": "raw-ports", "details": {
-            "port_type": "tcp", "port_count": 1, "software_description": "Minecraft"}},
+            "port_type": port_type, "port_count": 1,
+            "software_description": str(software_description or "Minecraft")[:60]}},
         "origin": {"type": "agent", "data": {
             "agent_id": agent_id,
             "config": {"fields": [
@@ -469,7 +473,10 @@ def _playit_agent_id():
     return str(agent_id)
 
 
-def _find_existing_tunnel(server_name, local_port, domain=None, subdomain=None, tunnels=None):
+def _find_existing_tunnel(
+    server_name, local_port, domain=None, subdomain=None, tunnels=None,
+    port_type="tcp", allow_port_only=False,
+):
     """Find an existing tunnel by target plus its domain/name, never port alone."""
     agent_id = _playit_agent_id()
     wanted_host = (
@@ -479,6 +486,9 @@ def _find_existing_tunnel(server_name, local_port, domain=None, subdomain=None, 
     wanted_subdomain = str(subdomain or "").lower()
     candidates = []
     for tunnel in (tunnels if tunnels is not None else playit_list_tunnels()):
+        tunnel_port_type = str(tunnel.get("port_type") or "").lower()
+        if tunnel_port_type and tunnel_port_type != str(port_type).lower():
+            continue
         tunnel_agent, tunnel_port = _tunnel_origin(tunnel)
         if tunnel_port is None or str(tunnel_port) != str(int(local_port)):
             continue
@@ -491,7 +501,7 @@ def _find_existing_tunnel(server_name, local_port, domain=None, subdomain=None, 
             and any(host.split(".", 1)[0] == wanted_subdomain for host in hosts)
         )
         same_name = str(tunnel.get("name") or "").strip().casefold() == str(server_name).strip().casefold()
-        rank = 3 if exact_host else 2 if same_subdomain else 1 if same_name else 0
+        rank = 4 if exact_host else 3 if same_subdomain else 2 if same_name else 1 if allow_port_only else 0
         if rank:
             candidates.append((rank, tunnel))
 
@@ -617,6 +627,7 @@ def adopt_existing_tunnel(server_dir, server_name):
         "cname_record_id": cname_id,
         "dns_mode": dns_mode,
         "detected": True,
+        **({"voice": existing["voice"]} if existing and existing.get("voice") else {}),
     }
     save_state(server_dir, state)
     print(f"[TUNNEL] Adopted existing Playit tunnel for {server_name}: {state['address']}")
@@ -770,6 +781,243 @@ def _read_server_port(server_dir, fallback=25565):
     return fallback
 
 
+def voicechat_config_path(server_dir):
+    """Find Simple Voice Chat's server config for Fabric/Forge or Paper."""
+    for relative in (
+        os.path.join("config", "voicechat", "voicechat-server.properties"),
+        os.path.join("plugins", "voicechat", "voicechat-server.properties"),
+    ):
+        path = os.path.join(server_dir, relative)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _read_properties(path):
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped or stripped.startswith(("#", "!")) or "=" not in stripped:
+                    continue
+                key, value = stripped.split("=", 1)
+                values[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return values
+
+
+def _set_property(path, key, value):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError as exc:
+        raise TunnelError(f"Could not read {os.path.basename(path)}: {exc}")
+    found = False
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(key + "=") or stripped.startswith(key + " "):
+            lines[index] = f"{key}={value}"
+            found = True
+            break
+    if not found:
+        lines.append(f"{key}={value}")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+def _voicechat_local_port(server_dir, config_path):
+    props = _read_properties(config_path)
+    try:
+        port = int(props.get("port", "24454"))
+    except ValueError:
+        raise TunnelError("Simple Voice Chat has an invalid UDP port in its server config")
+    if port == -1:
+        port = _read_server_port(server_dir)
+    if not 1 <= port <= 65535:
+        raise TunnelError(f"Simple Voice Chat UDP port is out of range: {port}")
+    return port, props
+
+
+def _voice_state(server_dir):
+    state = load_state(server_dir) or {}
+    voice = state.get("voice")
+    return state, voice if isinstance(voice, dict) else None
+
+
+def _store_voice_state(server_dir, state, voice):
+    state["voice"] = voice
+    save_state(server_dir, state)
+    return voice
+
+
+def adopt_existing_voice_tunnel(server_dir, server_name):
+    """Detect an existing UDP tunnel and reconcile voicechat-server.properties."""
+    config_path = voicechat_config_path(server_dir)
+    if not config_path:
+        return None
+    local_port, props = _voicechat_local_port(server_dir, config_path)
+    state, saved_voice = _voice_state(server_dir)
+    tunnels = playit_list_tunnels()
+    tunnel = None
+    if saved_voice and saved_voice.get("tunnel_id"):
+        tunnel = next(
+            (item for item in tunnels
+             if str(item.get("id")) == str(saved_voice["tunnel_id"])),
+            None,
+        )
+    if not tunnel:
+        tunnel = _find_existing_tunnel(
+            f"{server_name} Voice",
+            local_port,
+            tunnels=tunnels,
+            port_type="udp",
+            allow_port_only=True,
+        )
+    if not tunnel:
+        return None
+    tunnel_id = str(tunnel.get("id") or "")
+    tunnel_port_type = str(tunnel.get("port_type") or "").lower()
+    _agent_id, tunnel_port = _tunnel_origin(tunnel)
+    if not tunnel_id or (tunnel_port_type and tunnel_port_type != "udp"):
+        return None
+    if tunnel_port and str(tunnel_port) != str(local_port):
+        return None
+    auto_domain, public_port = _tunnel_allocation(tunnel)
+    if not auto_domain or not public_port:
+        return None
+
+    voice_host = f"{auto_domain}:{public_port}"
+    if props.get("voice_host", "") != voice_host:
+        _set_property(config_path, "voice_host", voice_host)
+    voice = {
+        "tunnel_id": tunnel_id,
+        "playit_name": str(tunnel.get("name") or f"{server_name} Voice"),
+        "local_port": local_port,
+        "auto_domain": auto_domain,
+        "public_port": public_port,
+        "voice_host": voice_host,
+        "config_path": os.path.relpath(config_path, server_dir).replace("\\", "/"),
+    }
+    _store_voice_state(server_dir, state, voice)
+    return voice
+
+
+def setup_voice_tunnel(server_dir, server_name, tunnel_name=None):
+    """Create/reuse a UDP Playit tunnel for Simple Voice Chat."""
+    config_path = voicechat_config_path(server_dir)
+    if not config_path:
+        raise TunnelError(
+            "Simple Voice Chat server config not found; install the mod/plugin and start the server once first")
+    local_port, props = _voicechat_local_port(server_dir, config_path)
+    state, saved_voice = _voice_state(server_dir)
+    tunnels = playit_list_tunnels(force=True)
+    tunnel = None
+    if saved_voice and saved_voice.get("tunnel_id"):
+        tunnel = next(
+            (item for item in tunnels
+             if str(item.get("id")) == str(saved_voice["tunnel_id"])),
+            None,
+        )
+    if not tunnel:
+        tunnel = _find_existing_tunnel(
+            f"{server_name} Voice",
+            local_port,
+            tunnels=tunnels,
+            port_type="udp",
+            allow_port_only=True,
+        )
+
+    requested_name = str(tunnel_name or "").strip()
+    if tunnel:
+        tunnel_id = str(tunnel.get("id") or "")
+        _agent_id, tunnel_port = _tunnel_origin(tunnel)
+        if tunnel_port and str(tunnel_port) != str(local_port):
+            raise TunnelError(
+                f"Existing Simple Voice Chat tunnel targets UDP {tunnel_port}, "
+                f"but this server uses {local_port}.")
+        current_name = str(tunnel.get("name") or "")
+        if requested_name and _normalize_playit_name(requested_name) != current_name:
+            current_name = playit_rename_tunnel(tunnel_id, requested_name)
+            tunnel = dict(tunnel)
+            tunnel["name"] = current_name
+        else:
+            current_name = current_name or f"{server_name} Voice"
+        auto_domain, public_port = _tunnel_allocation(tunnel)
+    else:
+        current_name = _normalize_playit_name(
+            requested_name or f"{server_name} Voice", allow_short=True)
+        tunnel_id = playit_create_tunnel(
+            current_name, local_port, port_type="udp",
+            software_description="Simple Voice Chat",
+        )
+        auto_domain = public_port = None
+        state["voice"] = {
+            "tunnel_id": tunnel_id,
+            "playit_name": current_name,
+            "local_port": local_port,
+            "auto_domain": "",
+            "public_port": None,
+            "voice_host": "",
+            "config_path": os.path.relpath(config_path, server_dir).replace("\\", "/"),
+        }
+        save_state(server_dir, state)
+
+    for _ in range(12 if not (auto_domain and public_port) else 0):
+        time.sleep(5)
+        auto_domain = public_port = None
+        for item in playit_list_tunnels(force=True):
+            if str(item.get("id")) == tunnel_id:
+                auto_domain, public_port = _tunnel_allocation(item)
+                if auto_domain and public_port:
+                    break
+        if auto_domain and public_port:
+            break
+    if not auto_domain or not public_port:
+        raise TunnelError("Simple Voice Chat tunnel was created but Playit did not allocate a public address")
+
+    voice_host = f"{auto_domain}:{public_port}"
+    if props.get("voice_host", "") != voice_host:
+        _set_property(config_path, "voice_host", voice_host)
+    voice = {
+        "tunnel_id": tunnel_id,
+        "playit_name": current_name,
+        "local_port": local_port,
+        "auto_domain": auto_domain,
+        "public_port": public_port,
+        "voice_host": voice_host,
+        "config_path": os.path.relpath(config_path, server_dir).replace("\\", "/"),
+    }
+    _store_voice_state(server_dir, state, voice)
+    return voice
+
+
+def remove_voice_tunnel(server_dir):
+    """Remove only the Simple Voice Chat UDP tunnel and its local override."""
+    state, voice = _voice_state(server_dir)
+    if not voice:
+        raise TunnelError("This server has no Simple Voice Chat tunnel")
+    if voice.get("tunnel_id"):
+        playit_delete_tunnel(voice["tunnel_id"])
+    config_path = voicechat_config_path(server_dir)
+    if config_path:
+        props = _read_properties(config_path)
+        if props.get("voice_host", "") == str(voice.get("voice_host") or ""):
+            _set_property(config_path, "voice_host", "")
+    state.pop("voice", None)
+    if state.get("tunnel_id"):
+        save_state(server_dir, state)
+    else:
+        try:
+            os.remove(os.path.join(server_dir, ".playit"))
+        except OSError:
+            pass
+    return True
+
+
 def _configure_tunnel_dns(domain, subdomain, auto_domain, public_port, known_hosts=()):
     address = f"{subdomain}.{domain}" if subdomain else domain
     address_key = address.lower().rstrip(".")
@@ -843,6 +1091,7 @@ def setup_tunnel(server_dir, server_name, domain, subdomain, local_port=None, tu
             "srv_record_id": None,
             "cname_record_id": None,
             "dns_mode": "pending",
+            **({"voice": old_state["voice"]} if old_state and old_state.get("voice") else {}),
         })
 
     for _ in range(12 if not (auto_domain and public_port) else 0):
@@ -869,6 +1118,7 @@ def setup_tunnel(server_dir, server_name, domain, subdomain, local_port=None, tu
         "srv_record_id": srv_id,
         "cname_record_id": cname_id,
         "dns_mode": dns_mode,
+        **({"voice": old_state["voice"]} if old_state and old_state.get("voice") else {}),
     }
     save_state(server_dir, state)
     return state
@@ -921,6 +1171,21 @@ def remove_tunnel(server_dir):
     if state.get("tunnel_id"):
         print(f"[TUNNEL] Deleting playit tunnel {state['tunnel_id']}")
         playit_delete_tunnel(state["tunnel_id"])
+    voice = state.get("voice")
+    if voice:
+        state.pop("tunnel_id", None)
+        state.pop("playit_name", None)
+        state.pop("auto_domain", None)
+        state.pop("port", None)
+        state.pop("domain", None)
+        state.pop("subdomain", None)
+        state.pop("address", None)
+        state.pop("srv_record_id", None)
+        state.pop("cname_record_id", None)
+        state.pop("dns_mode", None)
+        state["voice"] = voice
+        save_state(server_dir, state)
+        return
     path = os.path.join(server_dir, ".playit")
     try:
         os.remove(path)
