@@ -511,16 +511,43 @@ def adopt_existing_tunnel(server_dir, server_name):
                 existing["auto_domain"] = auto_domain
             if public_port:
                 existing["port"] = public_port
-            save_state(server_dir, existing)
             if auto_domain and public_port and (
                 not existing.get("address") or existing.get("dns_mode") == "pending"
             ):
+                save_state(server_dir, existing)
                 return setup_tunnel(
                     server_dir,
                     server_name,
                     existing.get("domain") or "luau.online",
                     existing.get("subdomain") or str(server_name).lower(),
                 )
+            if auto_domain and public_port and existing.get("address") and existing.get("dns_mode") in (
+                "playit-delegated", "cloudflare", "existing-playit-domain"
+            ):
+                address = str(existing["address"])
+                delegated = _cf_is_playit_delegated(address)
+                if delegated:
+                    existing["dns_mode"] = "playit-delegated"
+                    save_state(server_dir, existing)
+                    return existing
+                known_hosts = _tunnel_hostnames(tunnel)
+                srv_id, cname_id, dns_mode, address = _configure_tunnel_dns(
+                    existing.get("domain") or "luau.online",
+                    existing.get("subdomain") or str(server_name).lower(),
+                    auto_domain,
+                    public_port,
+                    known_hosts,
+                )
+                _delete_replaced_dns(existing, srv_id, cname_id)
+                existing.update({
+                    "auto_domain": auto_domain,
+                    "port": public_port,
+                    "address": address,
+                    "srv_record_id": srv_id,
+                    "cname_record_id": cname_id,
+                    "dns_mode": dns_mode,
+                })
+            save_state(server_dir, existing)
             return existing
     local_port = _read_server_port(server_dir)
     tunnel = _find_existing_tunnel(
@@ -548,16 +575,23 @@ def adopt_existing_tunnel(server_dir, server_name):
         except Exception as exc:
             print(f"[TUNNEL] Could not inspect existing DNS delegation for {custom_host}: {exc}")
 
+    srv_id = cname_id = None
+    address = custom_host or f"{auto_domain}:{public_port}"
+    dns_mode = "playit-delegated" if delegated else "existing-playit-domain" if custom_host else "unconfigured"
+    if custom_host and not delegated:
+        srv_id, cname_id, dns_mode, address = _configure_tunnel_dns(
+            domain, subdomain, auto_domain, public_port, hostnames)
+
     state = {
         "tunnel_id": tunnel_id,
         "auto_domain": auto_domain,
         "port": public_port,
         "domain": domain,
         "subdomain": subdomain,
-        "address": custom_host or f"{auto_domain}:{public_port}",
-        "srv_record_id": None,
-        "cname_record_id": None,
-        "dns_mode": "playit-delegated" if delegated else "existing-playit-domain" if custom_host else "unconfigured",
+        "address": address,
+        "srv_record_id": srv_id,
+        "cname_record_id": cname_id,
+        "dns_mode": dns_mode,
         "detected": True,
     }
     save_state(server_dir, state)
@@ -819,7 +853,8 @@ def update_tunnel_subdomain(server_dir, subdomain, domain=None):
     address = f"{subdomain}.{domain}" if subdomain else domain
     old_address = str(state.get("address") or "").lower().rstrip(".")
     if state.get("dns_mode") == "playit-delegated" and address.lower().rstrip(".") == old_address:
-        return state
+        if _cf_is_playit_delegated(address):
+            return state
     known_hosts = {old_address} if old_address else set()
     try:
         tunnel = next(
