@@ -4362,7 +4362,6 @@ async def mc_api_tunnel(request):
             return web.json_response({"error": str(e)}, status=400)
         return web.json_response({"ok": True})
 
-    state = playit_setup.load_state(server_dir)
     domain = (data.get("domain") or "luau.online").strip()
     subdomain = (data.get("subdomain") or name).strip().lower()
     if domain not in ("luau.online", "luaisgame.com"):
@@ -4370,13 +4369,11 @@ async def mc_api_tunnel(request):
     if not re.match(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", subdomain):
         return web.json_response({"error": "Invalid tunnel subdomain"}, status=400)
     try:
-        if state and state.get("auto_domain") and state.get("port"):
-            # Existing tunnel: just re-point the DNS at the new subdomain/domain.
-            new_state = await asyncio.to_thread(
-                playit_setup.update_tunnel_subdomain, server_dir, subdomain, domain)
-        else:
-            new_state = await asyncio.to_thread(
-                playit_setup.setup_tunnel, server_dir, name, domain, subdomain)
+        # setup_tunnel is idempotent: it validates the saved ID, adopts an
+        # existing remote tunnel when possible, and recreates one only when
+        # the previous Playit tunnel was removed.
+        new_state = await asyncio.to_thread(
+            playit_setup.setup_tunnel, server_dir, name, domain, subdomain)
     except Exception as e:
         print(f"[TUNNEL] failed for {name}: {e}")
         return web.json_response({"error": str(e)}, status=400)
