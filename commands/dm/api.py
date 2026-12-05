@@ -1351,7 +1351,7 @@ async def api_serve_avatar(request):
 
     avatar = str(user.get("avatar") or "").strip()
     parsed = urlparse(avatar)
-    if parsed.path.startswith("/api/dm/media/") and (
+    if parsed.path.startswith(("/api/dm/media/", "/media/")) and (
         not parsed.netloc or parsed.netloc.lower() in ("dm.luaisgame.com", "www.dm.luaisgame.com")
     ):
         media_name = os.path.basename(parsed.path)
@@ -1359,7 +1359,7 @@ async def api_serve_avatar(request):
         if media_name and os.path.isfile(media_path):
             return web.FileResponse(
                 media_path,
-                headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"},
+                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
             )
 
     source = ""
@@ -1398,7 +1398,7 @@ async def api_serve_avatar(request):
                             path = os.path.join(_root["media"], os.path.basename(saved))
                             return web.FileResponse(
                                 path,
-                                headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"},
+                                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
                             )
         except Exception as exc:
             print(f"[DM] Avatar import failed: {type(exc).__name__}")

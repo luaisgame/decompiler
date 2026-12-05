@@ -5364,7 +5364,27 @@ function headerAvatarHtml(user){
   var initial=escapeHtml((label||'?').slice(0,1).toUpperCase());
   var uid=String(user&&user.uid||'');
   if(!/^\d+$/.test(uid))return '<span class="user-avatar-wrap"><span class="user-avatar-fallback" aria-hidden="true">'+initial+'</span></span>';
-  return '<span class="user-avatar-wrap"><img src="https://dm.luaisgame.com/api/dm/avatar/'+encodeURIComponent(uid)+'" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="user-avatar-fallback" aria-hidden="true" hidden>'+initial+'</span></span>';
+  var avatarVersion=String(user&&user.avatar||'').split('/').pop()||'default';
+  return '<span class="user-avatar-wrap" id="headerAvatar"><img src="https://dm.luaisgame.com/api/dm/avatar/'+encodeURIComponent(uid)+'?v='+encodeURIComponent(avatarVersion)+'" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="user-avatar-fallback" aria-hidden="true" hidden>'+initial+'</span></span>';
+}
+var headerAvatarTimer=null,headerAvatarBusy=false;
+function refreshHeaderAvatar(){
+  if(!userInfo||headerAvatarBusy||document.visibilityState==='hidden')return;
+  headerAvatarBusy=true;
+  fetch('/api/auth/me',{credentials:'include',cache:'no-store'}).then(function(r){return r.ok?r.json():null}).then(function(user){
+    if(!user||user.authenticated===false||user.avatar===userInfo.avatar)return;
+    userInfo.avatar=user.avatar||'';
+    var current=document.getElementById('headerAvatar');
+    if(!current)return;
+    var holder=document.createElement('span');
+    holder.innerHTML=headerAvatarHtml(userInfo);
+    if(holder.firstElementChild)current.replaceWith(holder.firstElementChild);
+  }).catch(function(){}).finally(function(){headerAvatarBusy=false});
+}
+function startHeaderAvatarPolling(){
+  if(headerAvatarTimer)return;
+  headerAvatarTimer=setInterval(refreshHeaderAvatar,10000);
+  document.addEventListener('visibilitychange',refreshHeaderAvatar);
 }
 async function checkAuth(){
   try{
@@ -5382,6 +5402,7 @@ async function checkAuth(){
   var mcpEl=document.getElementById('mcpBtn');if(mcpEl)mcpEl.style.display=userInfo.mc_owner?'':'none';
   startAdminPresence();
   startSidebarPlayerPolling();
+  startHeaderAvatarPolling();
   return true;
 }
  function loadServers(after){
