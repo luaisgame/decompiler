@@ -1442,75 +1442,6 @@ def _get_user_info(request):
     return dm_auth.request_user_public(request)
 
 
-def _discord_avatar_source(user):
-    """Return only a trusted Discord CDN avatar URL from a stored account."""
-    avatar = str((user or {}).get("avatar") or "").strip()
-    discord_id = str((user or {}).get("discord_id") or (user or {}).get("id") or "")
-    if not avatar:
-        return ""
-    parsed = urlparse(avatar)
-    if (
-        parsed.scheme == "https"
-        and (parsed.hostname or "").lower() == "cdn.discordapp.com"
-        and re.match(r"^/avatars/\d+/[^/]+\.(?:png|gif|webp|jpg)$", parsed.path, re.IGNORECASE)
-    ):
-        return parsed.geturl()
-    if discord_id.isdigit() and re.fullmatch(r"[A-Za-z0-9_]+", avatar):
-        extension = "gif" if avatar.startswith("a_") else "png"
-        return f"https://cdn.discordapp.com/avatars/{discord_id}/{avatar}.{extension}"
-    return ""
-
-
-def _auth_avatar_fallback(user):
-    label = str((user or {}).get("display_name") or (user or {}).get("username") or "?")
-    initial = next((char for char in label if char.isascii() and char.isalnum()), "?")
-    identity = str((user or {}).get("discord_id") or (user or {}).get("id") or label)
-    palette = ("#5865f2", "#0f766e", "#7c3aed", "#c2410c", "#2563eb", "#a21caf")
-    color = palette[int(hashlib.sha256(identity.encode("utf-8")).hexdigest()[:2], 16) % len(palette)]
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">'
-        f'<rect width="64" height="64" rx="32" fill="{color}"/>'
-        f'<text x="32" y="34" text-anchor="middle" dominant-baseline="central" '
-        f'font-family="Arial,sans-serif" font-size="29" font-weight="700" fill="#fff">{initial}</text>'
-        '</svg>'
-    )
-    return web.Response(
-        body=svg.encode("utf-8"),
-        content_type="image/svg+xml",
-        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
-    )
-
-
-async def handle_auth_avatar(request):
-    """Same-origin avatar proxy with a locally generated fallback."""
-    user = _get_user_info(request)
-    if not user:
-        return web.Response(status=401)
-    source = _discord_avatar_source(user)
-    if source:
-        try:
-            timeout = aiohttp.ClientTimeout(total=6)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(source, headers={"User-Agent": "LuauGame-MC-Panel/1.0"}) as response:
-                    content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].lower()
-                    if response.status == 200 and content_type in {
-                        "image/png", "image/jpeg", "image/gif", "image/webp",
-                    } and (response.content_length is None or response.content_length <= 1024 * 1024):
-                        image = await response.content.read(1024 * 1024 + 1)
-                        if len(image) <= 1024 * 1024:
-                            return web.Response(
-                                body=image,
-                                content_type=content_type,
-                                headers={
-                                    "Cache-Control": "private, no-store",
-                                    "X-Content-Type-Options": "nosniff",
-                                },
-                            )
-        except Exception as exc:
-            print(f"[AUTH] Avatar proxy failed: {type(exc).__name__}")
-    return _auth_avatar_fallback(user)
-
-
 def _is_admin(request):
     user = _get_user_info(request)
     if not user:
@@ -5431,7 +5362,9 @@ function canPriv(privilege){
 function headerAvatarHtml(user){
   var label=String(user&& (user.display_name||user.username)||'?').trim();
   var initial=escapeHtml((label||'?').slice(0,1).toUpperCase());
-  return '<span class="user-avatar-wrap"><img src="/api/auth/avatar" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="user-avatar-fallback" aria-hidden="true" hidden>'+initial+'</span></span>';
+  var uid=String(user&&user.uid||'');
+  if(!/^\d+$/.test(uid))return '<span class="user-avatar-wrap"><span class="user-avatar-fallback" aria-hidden="true">'+initial+'</span></span>';
+  return '<span class="user-avatar-wrap"><img src="https://dm.luaisgame.com/api/dm/avatar/'+encodeURIComponent(uid)+'" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="user-avatar-fallback" aria-hidden="true" hidden>'+initial+'</span></span>';
 }
 async function checkAuth(){
   try{
@@ -8480,7 +8413,6 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_get("/api/auth/login", handle_discord_auth)
     app.router.add_get("/api/auth/verify", handle_discord_verify)
     app.router.add_get("/api/auth/me", handle_auth_me)
-    app.router.add_get("/api/auth/avatar", handle_auth_avatar)
     app.router.add_get("/api/auth/callback", handle_discord_callback)
     app.router.add_get("/api/admin", handle_admin_data)
     app.router.add_get("/api/logs", handle_logs)

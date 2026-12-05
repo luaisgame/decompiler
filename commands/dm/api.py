@@ -16,7 +16,9 @@ import re
 import secrets
 import string
 import time
+from urllib.parse import urlparse
 
+import aiohttp
 from aiohttp import web
 
 from . import auth, db, realtime
@@ -135,6 +137,8 @@ def _save_media(value: str, kind: str, uid: int) -> str:
     if len(raw) > MAX_MEDIA_BYTES:
         raise ValueError("image is too large (max 5 MB)")
     ext = "gif" if "gif" in header else "png"
+    if "webp" in header:
+        ext = "webp"
     if "jpeg" in header or "jpg" in header:
         ext = "jpg"
     name = f"{kind}_{uid}_{secrets.token_hex(8)}.{ext}"
@@ -1316,6 +1320,91 @@ async def api_serve_media(request):
     return web.FileResponse(path, headers={"Cache-Control": "public, max-age=604800"})
 
 
+def _avatar_fallback(user):
+    label = str(user.get("display_name") or user.get("username") or "?")
+    initial = next((char for char in label if char.isascii() and char.isalnum()), "?")
+    palette = ("#5865f2", "#0f766e", "#7c3aed", "#c2410c", "#2563eb", "#a21caf")
+    color = palette[int(user.get("id") or 0) % len(palette)]
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">'
+        f'<rect width="64" height="64" rx="32" fill="{color}"/>'
+        f'<text x="32" y="34" text-anchor="middle" dominant-baseline="central" '
+        f'font-family="Arial,sans-serif" font-size="29" font-weight="700" fill="#fff">{initial}</text>'
+        '</svg>'
+    )
+    return web.Response(
+        body=svg.encode("utf-8"),
+        content_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def api_serve_avatar(request):
+    """Serve a profile avatar from dm media, importing a Discord avatar once if needed."""
+    try:
+        uid = int(request.match_info.get("uid") or 0)
+    except (TypeError, ValueError):
+        raise web.HTTPNotFound(text="not found")
+    user = auth.get_user(uid)
+    if not user:
+        raise web.HTTPNotFound(text="not found")
+
+    avatar = str(user.get("avatar") or "").strip()
+    parsed = urlparse(avatar)
+    if parsed.path.startswith("/api/dm/media/") and (
+        not parsed.netloc or parsed.netloc.lower() in ("dm.luaisgame.com", "www.dm.luaisgame.com")
+    ):
+        media_name = os.path.basename(parsed.path)
+        media_path = os.path.join(_root["media"], media_name)
+        if media_name and os.path.isfile(media_path):
+            return web.FileResponse(
+                media_path,
+                headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"},
+            )
+
+    source = ""
+    discord_id = str(user.get("discord_id") or "")
+    if (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == "cdn.discordapp.com"
+        and parsed.path.startswith("/avatars/")
+    ):
+        source = parsed.geturl()
+    elif discord_id.isdigit() and re.fullmatch(r"[A-Za-z0-9_]+", avatar):
+        ext = "gif" if avatar.startswith("a_") else "png"
+        source = f"https://cdn.discordapp.com/avatars/{discord_id}/{avatar}.{ext}"
+
+    if source:
+        try:
+            timeout = aiohttp.ClientTimeout(total=6)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    source,
+                    headers={"User-Agent": "LuauGame-DM/1.0"},
+                    allow_redirects=False,
+                ) as response:
+                    mime = (response.headers.get("Content-Type") or "").split(";", 1)[0].lower()
+                    if response.status == 200 and mime in {
+                        "image/png", "image/jpeg", "image/gif", "image/webp",
+                    } and (response.content_length is None or response.content_length <= MAX_MEDIA_BYTES):
+                        raw = await response.content.read(MAX_MEDIA_BYTES + 1)
+                        if len(raw) <= MAX_MEDIA_BYTES:
+                            data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+                            saved = _save_media(data_url, "avatar", uid)
+                            db.run(
+                                "UPDATE users SET avatar=? WHERE id=? AND avatar=?",
+                                (saved, uid, avatar),
+                            )
+                            path = os.path.join(_root["media"], os.path.basename(saved))
+                            return web.FileResponse(
+                                path,
+                                headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"},
+                            )
+        except Exception as exc:
+            print(f"[DM] Avatar import failed: {type(exc).__name__}")
+    return _avatar_fallback(user)
+
+
 # --------------------------------------------------------------------------
 # badges + vanity (owner controlled) + admin
 # --------------------------------------------------------------------------
@@ -1579,6 +1668,7 @@ ROUTES = [
     ("POST", "/api/dm/uploads/{uid}/complete", api_upload_complete),
     ("DELETE", "/api/dm/uploads/{uid}", api_upload_abort),
     ("GET", "/api/dm/files/{aid}/{name}", api_serve_file),
+    ("GET", "/api/dm/avatar/{uid}", api_serve_avatar),
     ("GET", "/api/dm/media/{name}", api_serve_media),
 
     ("GET", "/api/dm/badges", api_list_badges),
