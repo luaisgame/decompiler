@@ -1441,6 +1441,76 @@ def _get_user_info(request):
     """
     return dm_auth.request_user_public(request)
 
+
+def _discord_avatar_source(user):
+    """Return only a trusted Discord CDN avatar URL from a stored account."""
+    avatar = str((user or {}).get("avatar") or "").strip()
+    discord_id = str((user or {}).get("discord_id") or (user or {}).get("id") or "")
+    if not avatar:
+        return ""
+    parsed = urlparse(avatar)
+    if (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == "cdn.discordapp.com"
+        and re.match(r"^/avatars/\d+/[^/]+\.(?:png|gif|webp|jpg)$", parsed.path, re.IGNORECASE)
+    ):
+        return parsed.geturl()
+    if discord_id.isdigit() and re.fullmatch(r"[A-Za-z0-9_]+", avatar):
+        extension = "gif" if avatar.startswith("a_") else "png"
+        return f"https://cdn.discordapp.com/avatars/{discord_id}/{avatar}.{extension}"
+    return ""
+
+
+def _auth_avatar_fallback(user):
+    label = str((user or {}).get("display_name") or (user or {}).get("username") or "?")
+    initial = next((char for char in label if char.isascii() and char.isalnum()), "?")
+    identity = str((user or {}).get("discord_id") or (user or {}).get("id") or label)
+    palette = ("#5865f2", "#0f766e", "#7c3aed", "#c2410c", "#2563eb", "#a21caf")
+    color = palette[int(hashlib.sha256(identity.encode("utf-8")).hexdigest()[:2], 16) % len(palette)]
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">'
+        f'<rect width="64" height="64" rx="32" fill="{color}"/>'
+        f'<text x="32" y="34" text-anchor="middle" dominant-baseline="central" '
+        f'font-family="Arial,sans-serif" font-size="29" font-weight="700" fill="#fff">{initial}</text>'
+        '</svg>'
+    )
+    return web.Response(
+        body=svg.encode("utf-8"),
+        content_type="image/svg+xml",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def handle_auth_avatar(request):
+    """Same-origin avatar proxy with a locally generated fallback."""
+    user = _get_user_info(request)
+    if not user:
+        return web.Response(status=401)
+    source = _discord_avatar_source(user)
+    if source:
+        try:
+            timeout = aiohttp.ClientTimeout(total=6)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(source, headers={"User-Agent": "LuauGame-MC-Panel/1.0"}) as response:
+                    content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].lower()
+                    if response.status == 200 and content_type in {
+                        "image/png", "image/jpeg", "image/gif", "image/webp",
+                    } and (response.content_length is None or response.content_length <= 1024 * 1024):
+                        image = await response.content.read(1024 * 1024 + 1)
+                        if len(image) <= 1024 * 1024:
+                            return web.Response(
+                                body=image,
+                                content_type=content_type,
+                                headers={
+                                    "Cache-Control": "private, no-store",
+                                    "X-Content-Type-Options": "nosniff",
+                                },
+                            )
+        except Exception as exc:
+            print(f"[AUTH] Avatar proxy failed: {type(exc).__name__}")
+    return _auth_avatar_fallback(user)
+
+
 def _is_admin(request):
     user = _get_user_info(request)
     if not user:
@@ -4289,6 +4359,7 @@ async def mc_api_create(request):
     tunnel = data.get("tunnel") or {}
     tunnel_domain = (tunnel.get("domain") or "luau.online").strip()
     tunnel_sub = (tunnel.get("subdomain") or name).strip().lower()
+    tunnel_name = (tunnel.get("tunnel_name") or name).strip()
     if not name or not all(c.isalnum() or c in "-_" for c in name):
         return web.json_response({"error": "Invalid server name (alphanumeric, - _) only"}, status=400)
     if version and not re.match(r"^\d+\.\d+(?:\.\d+)?$", version):
@@ -4298,6 +4369,8 @@ async def mc_api_create(request):
             return web.json_response({"error": "Invalid tunnel domain"}, status=400)
         if not re.match(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", tunnel_sub):
             return web.json_response({"error": "Invalid tunnel subdomain"}, status=400)
+        if not tunnel_name.isascii() or not all(c.isalnum() or c in " _-" for c in tunnel_name):
+            return web.json_response({"error": "Playit tunnel name must use ASCII letters, numbers, spaces, _ or -"}, status=400)
     server_dir = os.path.join(MC_DIR, name)
     if os.path.exists(server_dir):
         return web.json_response({"error": "Server folder already exists"}, status=409)
@@ -4319,7 +4392,8 @@ async def mc_api_create(request):
         try:
             from . import playit_setup
             tunnel_info = await asyncio.to_thread(
-                playit_setup.setup_tunnel, server_dir, name, tunnel_domain, tunnel_sub)
+                playit_setup.setup_tunnel, server_dir, name, tunnel_domain, tunnel_sub,
+                tunnel_name=tunnel_name)
         except Exception as e:
             print(f"[TUNNEL] setup failed for {name}: {e}")
             tunnel_info = {"error": str(e)}
@@ -4364,16 +4438,25 @@ async def mc_api_tunnel(request):
 
     domain = (data.get("domain") or "luau.online").strip()
     subdomain = (data.get("subdomain") or name).strip().lower()
+    tunnel_name = (data.get("tunnel_name") or name).strip()
     if domain not in ("luau.online", "luaisgame.com"):
         return web.json_response({"error": "Invalid tunnel domain"}, status=400)
     if not re.match(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", subdomain):
         return web.json_response({"error": "Invalid tunnel subdomain"}, status=400)
+    if (
+        len(tunnel_name) < 3
+        or len(tunnel_name) > 60
+        or not tunnel_name.isascii()
+        or not all(c.isalnum() or c in " _-" for c in tunnel_name)
+    ):
+        return web.json_response({"error": "Tunnel name must be 3-60 ASCII letters, numbers, spaces, _ or -"}, status=400)
     try:
         # setup_tunnel is idempotent: it validates the saved ID, adopts an
         # existing remote tunnel when possible, and recreates one only when
         # the previous Playit tunnel was removed.
         new_state = await asyncio.to_thread(
-            playit_setup.setup_tunnel, server_dir, name, domain, subdomain)
+            playit_setup.setup_tunnel, server_dir, name, domain, subdomain,
+            tunnel_name=tunnel_name)
     except Exception as e:
         print(f"[TUNNEL] failed for {name}: {e}")
         return web.json_response({"error": str(e)}, status=400)
@@ -5066,6 +5149,13 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .console-header .actions .rename{border-color:rgba(251,191,36,.28);color:#fbbf24}
 .console-header .actions .rename:hover{background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.5);color:#fde68a}
 .console-header .actions .live{border-color:rgba(236,72,153,.32);color:#f472b6;background:rgba(236,72,153,.07)}
+.tunnel-settings-row{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap}
+.tunnel-field{display:block;flex:1;min-width:145px;color:var(--mc-dim);font-size:10px;font-weight:650;letter-spacing:.5px;text-transform:uppercase}
+.tunnel-field input{display:block;width:100%;margin-top:5px;padding:8px 10px;border-radius:8px;border:1px solid var(--mc-line);
+  background:rgba(255,255,255,.03);color:#fff;font-size:12px;font-family:inherit;outline:none}
+.tunnel-field input:focus{border-color:rgba(167,139,250,.45)}
+.tunnel-domain-select{padding:8px 10px;border-radius:8px;border:1px solid var(--mc-line);background:#12151d;color:#fff;font-size:12px}
+.tunnel-domain-select option{background:#12151d;color:#fff}
 .shield-panel{border-bottom:1px solid rgba(34,211,238,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:240px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .backups-panel{border-bottom:1px solid rgba(96,165,250,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:280px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .backup-act{padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:rgba(255,255,255,.65);font-size:11px;cursor:pointer;font-family:inherit;transition:all .15s;white-space:nowrap}
@@ -5338,25 +5428,10 @@ function canPriv(privilege){
   var server=serversByName[activeServer];
   return !!(server&&server.privileges&&server.privileges.indexOf(privilege)!==-1);
 }
-function discordAvatarUrl(user){
-  var avatar=String(user&&user.avatar||'').trim();
-  if(!avatar)return '';
-  try{
-    var parsed=new URL(avatar,window.location.href);
-    if(parsed.protocol==='https:'&&parsed.hostname==='cdn.discordapp.com'&&parsed.pathname.indexOf('/avatars/')===0)return parsed.href;
-  }catch(e){}
-  if(/^[A-Za-z0-9_]+$/.test(avatar)&&/^\d+$/.test(String(user&&user.id||''))){
-    var extension=avatar.indexOf('a_')===0?'gif':'png';
-    return 'https://cdn.discordapp.com/avatars/'+encodeURIComponent(user.id)+'/'+encodeURIComponent(avatar)+'.'+extension+'?size=64';
-  }
-  return '';
-}
 function headerAvatarHtml(user){
   var label=String(user&& (user.display_name||user.username)||'?').trim();
   var initial=escapeHtml((label||'?').slice(0,1).toUpperCase());
-  var avatar=discordAvatarUrl(user);
-  if(!avatar)return '<span class="user-avatar-wrap"><span class="user-avatar-fallback" aria-hidden="true">'+initial+'</span></span>';
-  return '<span class="user-avatar-wrap"><img src="'+escapeAttr(avatar)+'" alt="" referrerpolicy="no-referrer" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="user-avatar-fallback" aria-hidden="true" hidden>'+initial+'</span></span>';
+  return '<span class="user-avatar-wrap"><img src="/api/auth/avatar" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="user-avatar-fallback" aria-hidden="true" hidden>'+initial+'</span></span>';
 }
 async function checkAuth(){
   try{
@@ -6190,12 +6265,14 @@ function loadTunnel(){
       :'<span style="color:#fbbf24">No tunnel \u2014 the server is only reachable on your LAN</span>';
     var dnsNote=d.dns_mode==='playit-delegated'
       ?'DNS is already delegated to Playit; that existing configuration is preserved.'
-      :'Creates or reuses a playit.gg tunnel and points &lt;subdomain&gt; at it via Cloudflare (SRV + CNAME). The subdomain or domain can be changed any time.';
+      :'Playit tunnel name controls its label in your Playit account. Join subdomain controls the public Minecraft address.';
     panel.innerHTML='<div class="mods-title"><span>playit.gg tunnel</span></div>'
       +'<div class="no-mods" style="margin-bottom:8px">'+state+'</div>'
-      +'<div class="mod-item"><div style="flex:1;padding-right:10px;min-width:0"><input type="text" id="tunnelSub" placeholder="subdomain" value="'+escapeAttr(d.subdomain||activeServer)+'" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:#fff;font-size:12px;font-family:inherit;outline:none"></div>'
-      +'<select id="tunnelDomainSel" style="background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:8px 10px;color:#fff;font-size:12px;margin-right:6px"><option'+(d.domain==='luau.online'?' selected':'')+'>luau.online</option><option'+(d.domain==='luaisgame.com'?' selected':'')+'>luaisgame.com</option></select>'
-      +'<button class="backup-act" onclick="setTunnel()">'+(d.exists?'Update domain':'Create tunnel')+'</button>'
+      +'<div class="mod-item tunnel-settings-row">'
+      +'<label class="tunnel-field">Playit tunnel name<input type="text" id="tunnelName" maxlength="60" placeholder="Tunnel name" value="'+escapeAttr(d.playit_name||activeServer)+'"></label>'
+      +'<label class="tunnel-field">Join subdomain<input type="text" id="tunnelSub" maxlength="63" placeholder="subdomain" value="'+escapeAttr(d.subdomain||activeServer)+'"></label>'
+      +'<select id="tunnelDomainSel" class="tunnel-domain-select" aria-label="Domain"><option'+(d.domain==='luau.online'?' selected':'')+'>luau.online</option><option'+(d.domain==='luaisgame.com'?' selected':'')+'>luaisgame.com</option></select>'
+      +'<button class="backup-act" onclick="setTunnel()">'+(d.exists?'Save changes':'Create tunnel')+'</button>'
       +(d.exists?'<button class="backup-act danger" onclick="removeTunnel()">Remove</button>':'')
       +'</div>'
       +'<div class="no-mods">'+dnsNote+'</div>';
@@ -6203,10 +6280,11 @@ function loadTunnel(){
 }
 function setTunnel(){
   var sub=(document.getElementById('tunnelSub')||{}).value||'';
+  var tunnelName=((document.getElementById('tunnelName')||{}).value||activeServer||'').trim();
   var dom=(document.getElementById('tunnelDomainSel')||{}).value||'luau.online';
-  fetch('/api/mc/tunnel',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer,subdomain:sub,domain:dom})}).then(function(r){return r.json()}).then(function(d){
+  fetch('/api/mc/tunnel',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer,tunnel_name:tunnelName,subdomain:sub,domain:dom})}).then(function(r){return r.json()}).then(function(d){
     if(d.error){alert(d.error);return}
-    toast('Tunnel ready \u2014 players join via '+(d.tunnel&&d.tunnel.address));
+    toast('Tunnel saved \u2014 players join via '+(d.tunnel&&d.tunnel.address));
     loadTunnel();
   });
 }
@@ -8402,6 +8480,7 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_get("/api/auth/login", handle_discord_auth)
     app.router.add_get("/api/auth/verify", handle_discord_verify)
     app.router.add_get("/api/auth/me", handle_auth_me)
+    app.router.add_get("/api/auth/avatar", handle_auth_avatar)
     app.router.add_get("/api/auth/callback", handle_discord_callback)
     app.router.add_get("/api/admin", handle_admin_data)
     app.router.add_get("/api/logs", handle_logs)

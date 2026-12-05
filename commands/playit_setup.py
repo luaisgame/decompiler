@@ -336,6 +336,32 @@ def playit_list_tunnels(force=False):
         return tunnels
 
 
+def _normalize_playit_name(name, allow_short=False):
+    safe_name = unicodedata.normalize("NFKD", str(name or ""))
+    safe_name = safe_name.encode("ascii", "ignore").decode("ascii")
+    safe_name = re.sub(r"[^A-Za-z0-9 _-]", "-", safe_name).strip()[:60]
+    if len(safe_name) < 3:
+        if allow_short:
+            return (safe_name + "-mc")[:60]
+        raise TunnelError("Playit tunnel names must be at least 3 ASCII characters")
+    return safe_name
+
+
+def playit_rename_tunnel(tunnel_id, name):
+    """Rename a tunnel in the Playit account."""
+    session = _playit_session()
+    if not session:
+        raise TunnelError("No Playit session is available")
+    safe_name = _normalize_playit_name(name)
+    _playit(
+        "/tunnels/rename",
+        payload={"tunnel_id": str(tunnel_id), "name": safe_name},
+        auth=f"Bearer {session}",
+    )
+    _invalidate_playit_cache()
+    return safe_name
+
+
 def playit_create_tunnel(name, local_port):
     """Create a minecraft-java tunnel -> 127.0.0.1:<local_port>. Returns tunnel id."""
     session = _playit_session()
@@ -345,11 +371,7 @@ def playit_create_tunnel(name, local_port):
     agent_id = data.get("agent_id")
     if not agent_id:
         raise TunnelError("playit agent id not found")
-    safe_name = unicodedata.normalize("NFKD", str(name))
-    safe_name = safe_name.encode("ascii", "ignore").decode("ascii")
-    safe_name = re.sub(r"[^A-Za-z0-9 _-]", "-", safe_name).strip()[:60]
-    if len(safe_name) < 3:
-        safe_name = (safe_name + "-mc")[:60]
+    safe_name = _normalize_playit_name(name, allow_short=True)
     payload = {
         "name": safe_name,
         "protocol": {"type": "raw-ports", "details": {
@@ -507,6 +529,7 @@ def adopt_existing_tunnel(server_dir, server_name):
         )
         if tunnel:
             auto_domain, public_port = _tunnel_allocation(tunnel)
+            existing["playit_name"] = str(tunnel.get("name") or existing.get("playit_name") or server_name)
             if auto_domain:
                 existing["auto_domain"] = auto_domain
             if public_port:
@@ -584,6 +607,7 @@ def adopt_existing_tunnel(server_dir, server_name):
 
     state = {
         "tunnel_id": tunnel_id,
+        "playit_name": str(tunnel.get("name") or server_name),
         "auto_domain": auto_domain,
         "port": public_port,
         "domain": domain,
@@ -771,11 +795,12 @@ def _delete_replaced_dns(old_state, srv_id, cname_id):
         cf_delete_record(old_state["cname_record_id"])
 
 
-def setup_tunnel(server_dir, server_name, domain, subdomain, local_port=None):
+def setup_tunnel(server_dir, server_name, domain, subdomain, local_port=None, tunnel_name=None):
     """Create or adopt a Playit tunnel, then configure its chosen DNS name."""
     if domain not in CF_ZONES:
         raise TunnelError(f"Unknown tunnel domain: {domain} (use luau.online or luaisgame.com)")
     port = int(local_port) if local_port else _read_server_port(server_dir)
+    desired_tunnel_name = _normalize_playit_name(tunnel_name or server_name, allow_short=True)
     old_state = load_state(server_dir)
     tunnel = None
     tunnels = playit_list_tunnels(force=True)
@@ -795,15 +820,21 @@ def setup_tunnel(server_dir, server_name, domain, subdomain, local_port=None):
 
     if tunnel:
         tunnel_id = str(tunnel["id"])
+        current_name = str(tunnel.get("name") or "")
+        if current_name != desired_tunnel_name:
+            playit_rename_tunnel(tunnel_id, desired_tunnel_name)
+            tunnel = dict(tunnel)
+            tunnel["name"] = desired_tunnel_name
         print(f"[TUNNEL] Reusing existing Playit tunnel {tunnel_id} for {server_name}.")
         auto_domain, public_port = _tunnel_allocation(tunnel)
     else:
         print(f"[TUNNEL] Creating playit tunnel for {server_name} -> 127.0.0.1:{port}")
-        tunnel_id = playit_create_tunnel(server_name, port)
+        tunnel_id = playit_create_tunnel(desired_tunnel_name, port)
         auto_domain = None
         public_port = None
         save_state(server_dir, {
             "tunnel_id": tunnel_id,
+            "playit_name": desired_tunnel_name,
             "auto_domain": "",
             "port": None,
             "domain": domain,
@@ -829,6 +860,7 @@ def setup_tunnel(server_dir, server_name, domain, subdomain, local_port=None):
     print(f"[TUNNEL] {server_name}: {auto_domain}:{public_port} -> {address}")
     state = {
         "tunnel_id": tunnel_id,
+        "playit_name": desired_tunnel_name,
         "auto_domain": auto_domain,
         "port": public_port,
         "domain": domain,
