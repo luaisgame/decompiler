@@ -4216,10 +4216,18 @@ async def mc_api_create(request):
     if loader not in ("fabric", "forge", "paper"):
         return web.json_response({"error": "Invalid loader (fabric, forge, paper)"}, status=400)
     version = data.get("version", "").strip()
+    tunnel = data.get("tunnel") or {}
+    tunnel_domain = (tunnel.get("domain") or "luau.online").strip()
+    tunnel_sub = (tunnel.get("subdomain") or name).strip().lower()
     if not name or not all(c.isalnum() or c in "-_" for c in name):
         return web.json_response({"error": "Invalid server name (alphanumeric, - _) only"}, status=400)
     if version and not re.match(r"^\d+\.\d+(?:\.\d+)?$", version):
         return web.json_response({"error": "Invalid Minecraft version"}, status=400)
+    if tunnel.get("enabled"):
+        if tunnel_domain not in ("luau.online", "luaisgame.com"):
+            return web.json_response({"error": "Invalid tunnel domain"}, status=400)
+        if not re.match(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", tunnel_sub):
+            return web.json_response({"error": "Invalid tunnel subdomain"}, status=400)
     server_dir = os.path.join(MC_DIR, name)
     if os.path.exists(server_dir):
         return web.json_response({"error": "Server folder already exists"}, status=409)
@@ -4236,7 +4244,67 @@ async def mc_api_create(request):
     if version:
         with open(os.path.join(server_dir, ".mc_version"), "w") as f:
             f.write(version)
-    return web.json_response({"ok": True})
+    tunnel_info = None
+    if tunnel.get("enabled"):
+        try:
+            from . import playit_setup
+            tunnel_info = await asyncio.to_thread(
+                playit_setup.setup_tunnel, server_dir, name, tunnel_domain, tunnel_sub)
+        except Exception as e:
+            print(f"[TUNNEL] setup failed for {name}: {e}")
+            tunnel_info = {"error": str(e)}
+    return web.json_response({"ok": True, "tunnel": tunnel_info})
+
+
+async def mc_api_tunnel(request):
+    """GET/POST/DELETE /api/mc/tunnel - manage a server's playit tunnel."""
+    name = request.query.get("name", "") if request.method == "GET" else ""
+    if not _mc_can(request, name, "version"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if request.method == "GET":
+        server_dir = _mc_safe_server_dir(name)
+        if not server_dir:
+            return web.json_response({"error": "Server not found"}, status=404)
+        from . import playit_setup
+        state = playit_setup.load_state(server_dir)
+        return web.json_response({"exists": bool(state), **(state or {})})
+
+    data = await request.json()
+    name = data.get("name", "").strip()
+    if not _mc_can(request, name, "version"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    server_dir = _mc_safe_server_dir(name)
+    if not server_dir:
+        return web.json_response({"error": "Server not found"}, status=404)
+    from . import playit_setup
+
+    if request.method == "DELETE":
+        try:
+            await asyncio.to_thread(playit_setup.remove_tunnel, server_dir)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"ok": True})
+
+    state = playit_setup.load_state(server_dir)
+    domain = (data.get("domain") or "luau.online").strip()
+    subdomain = (data.get("subdomain") or name).strip().lower()
+    if domain not in ("luau.online", "luaisgame.com"):
+        return web.json_response({"error": "Invalid tunnel domain"}, status=400)
+    if not re.match(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", subdomain):
+        return web.json_response({"error": "Invalid tunnel subdomain"}, status=400)
+    try:
+        if state:
+            # Existing tunnel: just re-point the DNS at the new subdomain/domain.
+            new_state = await asyncio.to_thread(
+                playit_setup.update_tunnel_subdomain, server_dir, subdomain, domain)
+        else:
+            new_state = await asyncio.to_thread(
+                playit_setup.setup_tunnel, server_dir, name, domain, subdomain)
+    except Exception as e:
+        print(f"[TUNNEL] failed for {name}: {e}")
+        return web.json_response({"error": str(e)}, status=400)
+    return web.json_response({"ok": True, "tunnel": new_state})
+
 
 async def mc_api_stop(request):
     data = await request.json()
@@ -5114,6 +5182,11 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
       <input type="text" id="newServerName" placeholder="New server name..." onkeydown="if(event.key==='Enter')createServer()">
       <select id="loaderSelect"><option value="fabric">Fabric</option><option value="forge">Forge</option><option value="paper">Paper</option></select>
       <select id="versionSelect"><option value="">Latest version</option></select>
+      <div style="display:flex;align-items:center;gap:5px;margin-top:6px;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:rgba(255,255,255,.55);cursor:pointer"><input type="checkbox" id="tunnelToggle" style="accent-color:#22d3ee"> playit tunnel</label>
+        <input type="text" id="tunnelSub" placeholder="subdomain" style="flex:1;min-width:70px;padding:5px 8px;border-radius:7px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.03);color:#fff;font-size:11px;outline:none">
+        <select id="tunnelDomain" style="padding:5px 8px;border-radius:7px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.05);color:#fff;font-size:11px"><option>luau.online</option><option>luaisgame.com</option></select>
+      </div>
       <button onclick="createServer()">+ Create Server</button>
     </div>
   </div>
@@ -5191,8 +5264,14 @@ function createServer(){
   var loader=sel?sel.value:'fabric';
   var version=versionSel?versionSel.value:'';
   if(!name)return;
-  fetch('/api/mc/create',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:name,loader:loader,version:version})}).then(function(r){return r.json()}).then(function(d){
+  var tToggle=document.getElementById('tunnelToggle');
+  var tSub=document.getElementById('tunnelSub');
+  var tDomain=document.getElementById('tunnelDomain');
+  var tunnel=tToggle&&tToggle.checked?{enabled:true,domain:tDomain?tDomain.value:'luau.online',subdomain:(tSub?tSub.value.trim():'')||name}:{enabled:false};
+  fetch('/api/mc/create',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:name,loader:loader,version:version,tunnel:tunnel})}).then(function(r){return r.json()}).then(function(d){
     if(d.error){alert(d.error);return}
+    if(d.tunnel&&d.tunnel.error){alert('Server created, but tunnel setup failed: '+d.tunnel.error)}
+    if(d.tunnel&&d.tunnel.address){alert('Tunnel ready \u2014 players join via '+d.tunnel.address)}
     inp.value='';loadServers(function(){selectServer(name)});
   });
 }
@@ -5219,6 +5298,7 @@ function consoleShell(name){
   if(canPriv('backup'))h+='<button class="backups" id="backupsBtn" onclick="toggleBackups()">Backups</button>';
   if(canPriv('version'))h+='<button class="version" onclick="changeServerVersion()">Version</button>';
   if(canPriv('version'))h+='<button class="shield" id="shieldBtn" onclick="toggleShield()">Shield</button>';
+  if(canPriv('version'))h+='<button class="shield" id="tunnelBtn" onclick="toggleTunnel()">Tunnel</button>';
   if(canPriv('icon'))h+='<button class="icon-upload" onclick="document.getElementById(\'serverIconInput\').click()">Icon</button>';
   if(canPriv('delete'))h+='<button class="rename" onclick="renameServer()">Rename</button>';
   if(canPriv('delete'))h+='<button class="delete" onclick="deleteServer()">Delete</button>';
@@ -5226,6 +5306,7 @@ function consoleShell(name){
   h+='<div class="mods-panel" id="modsPanel" style="display:none"></div>';
   h+='<div class="backups-panel" id="backupsPanel" style="display:none"></div>';
   h+='<div class="shield-panel" id="shieldPanel" style="display:none"></div>';
+  h+='<div class="shield-panel" id="tunnelPanel" style="display:none"></div>';
   h+='<div class="console-output" id="consoleOutput"></div>';
   var canSend=canPriv('command');
   h+='<div class="console-input-wrap"><span class="prompt">&gt;</span><div class="cmd-box"><input type="text" id="cmdInput" placeholder="'+(canSend?'Type a command... (Tab autocomplete \u00b7 \u2191/\u2193 history)':'Command access not granted')+'" autocomplete="off" '+(canSend?'':'disabled')+' onkeydown="cmdKey(event)" oninput="cmdFilter()" onfocus="cmdFocus(true)" onblur="cmdFocus(false)"><div class="cmd-palette" id="cmdPalette"></div></div></div>';
@@ -5237,6 +5318,7 @@ function selectServer(name){
   modsVisible=false;
   backupsVisible=false;
   shieldVisible=false;
+  tunnelVisible=false;
   suggestLoaded=false;detectedCmds=[];buildDyn();mcKnownPlayers=[];
   cmdTabBase='';cmdTabIndex=-1;cmdTabCands=[];
   closeFiles();
@@ -5828,6 +5910,52 @@ function setShield(on){
     if(d.error){alert(d.error);return}
     toast(on?('Shield enabled \u2014 players join via '+d.address):'Shield disabled \u2014 direct connections allowed');
     loadShield();
+  });
+}
+var tunnelVisible=false;
+function toggleTunnel(){
+  tunnelVisible=!tunnelVisible;
+  var panel=document.getElementById('tunnelPanel');
+  var btn=document.getElementById('tunnelBtn');
+  if(!panel)return;
+  if(tunnelVisible){panel.style.display='';if(btn)btn.classList.add('active');loadTunnel()}
+  else{panel.style.display='none';if(btn)btn.classList.remove('active')}
+}
+function loadTunnel(){
+  var panel=document.getElementById('tunnelPanel');
+  if(!panel||!activeServer)return;
+  fetch('/api/mc/tunnel?name='+encodeURIComponent(activeServer),{credentials:'include'}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){panel.innerHTML='<div class="no-mods">'+escapeHtml(d.error)+'</div>';return}
+    var state=d.exists
+      ?'<span style="color:#86efac">Online \u2014 players join via <b>'+escapeHtml(d.address||'')+'</b> <span style="color:rgba(255,255,255,.35)">('+escapeHtml(d.auto_domain||'')+':'+escapeHtml(String(d.port||''))+')</span></span>'
+      :'<span style="color:#fbbf24">No tunnel \u2014 the server is only reachable on your LAN</span>';
+    panel.innerHTML='<div class="mods-title"><span>playit.gg tunnel</span></div>'
+      +'<div class="no-mods" style="margin-bottom:8px">'+state+'</div>'
+      +'<div class="mod-item"><div style="flex:1;padding-right:10px;min-width:0"><input type="text" id="tunnelSub" placeholder="subdomain" value="'+escapeAttr(d.subdomain||activeServer)+'" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:#fff;font-size:12px;font-family:inherit;outline:none"></div>'
+      +'<select id="tunnelDomainSel" style="background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:8px 10px;color:#fff;font-size:12px;margin-right:6px"><option'+(d.domain==='luau.online'?' selected':'')+'>luau.online</option><option'+(d.domain==='luaisgame.com'?' selected':'')+'>luaisgame.com</option></select>'
+      +'<button class="backup-act" onclick="setTunnel()">'+(d.exists?'Update domain':'Create tunnel')+'</button>'
+      +(d.exists?'<button class="backup-act danger" onclick="removeTunnel()">Remove</button>':'')
+      +'</div>'
+      +'<div class="no-mods">Creates a playit.gg tunnel and points &lt;subdomain&gt; at it via Cloudflare (SRV + CNAME, automatic). The subdomain or domain can be changed any time \u2014 DNS re-points on save.</div>';
+  }).catch(function(){panel.innerHTML='<div class="no-mods">Could not load tunnel settings.</div>'});
+}
+function setTunnel(){
+  var sub=(document.getElementById('tunnelSub')||{}).value||'';
+  var dom=(document.getElementById('tunnelDomainSel')||{}).value||'luau.online';
+  fetch('/api/mc/tunnel',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer,subdomain:sub,domain:dom})}).then(function(r){return r.json()}).then(function(d){
+    if(d.error){alert(d.error);return}
+    toast('Tunnel ready \u2014 players join via '+(d.tunnel&&d.tunnel.address));
+    loadTunnel();
+  });
+}
+function removeTunnel(){
+  confirmDialog('Remove tunnel?','Deletes the playit tunnel and its DNS records. Players lose access immediately.',true).then(function(ok){
+    if(!ok)return;
+    fetch('/api/mc/tunnel',{method:'DELETE',headers:{'Content-Type':'application/json'},credentials:'include',body:JSON.stringify({name:activeServer})}).then(function(r){return r.json()}).then(function(d){
+      if(d.error){alert(d.error);return}
+      toast('Tunnel removed.','ok');
+      loadTunnel();
+    });
   });
 }
 var iconCrop={img:null,fileInput:null,scale:1,left:0,top:0,width:0,height:0,size:0,x:0,y:0,dragging:false,startX:0,startY:0,startCropX:0,startCropY:0};
@@ -8025,6 +8153,9 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_post("/api/mc/backup-delete", mc_api_backup_delete)
     app.router.add_get("/api/mc/shield", mc_api_shield)
     app.router.add_post("/api/mc/shield", mc_api_shield)
+    app.router.add_get("/api/mc/tunnel", mc_api_tunnel)
+    app.router.add_post("/api/mc/tunnel", mc_api_tunnel)
+    app.router.add_delete("/api/mc/tunnel", mc_api_tunnel)
     app.router.add_get("/api/mc/servers", mc_api_servers)
     app.router.add_get("/api/mc/permissions", mc_api_permissions)
     app.router.add_post("/api/mc/permissions", mc_api_add_permission)

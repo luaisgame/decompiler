@@ -56,6 +56,7 @@ FILES = [
     "decompile_client.luau",
     "saveinstance.luau",
     "minecraft_setup.py",
+    "commands/playit_setup.py",
 ]
 
 def ensure_cloudflared():

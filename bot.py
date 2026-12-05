@@ -59,6 +59,7 @@ GITHUB_FILES = [
     "commands/dm/realtime.py",
     "commands/dm/web.py",
     "minecraft_setup.py",
+    "commands/playit_setup.py",
 ]
 
 # The dm SPA's static assets aren't Python: with no checkout on disk they are
