@@ -4972,6 +4972,11 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .topbar .logo::before{content:"";width:9px;height:9px;border-radius:3px;background:var(--mc-accent);box-shadow:0 0 12px var(--mc-accent)}
 .topbar .user{gap:11px;font-size:13px;color:var(--mc-dim)}
 .topbar .user img{width:30px;height:30px;border-radius:50%;border:1.5px solid var(--mc-accent-line)}
+.topbar .user-avatar-wrap{position:relative;display:inline-grid;place-items:center;width:30px;height:30px;flex:0 0 30px;border-radius:50%;overflow:hidden}
+.topbar .user-avatar-wrap img{position:absolute;inset:0;width:30px;height:30px;object-fit:cover}
+.topbar .user-avatar-fallback{display:grid;place-items:center;width:30px;height:30px;border:1.5px solid var(--mc-accent-line);
+  border-radius:50%;background:#1b222a;color:#d9e3ed;font-size:12px;font-weight:700}
+.topbar .user-avatar-wrap [hidden]{display:none!important}
 .topbar .user .name{color:#fff;font-weight:600}
 .topbar .nav-link{padding:7px 13px;border-radius:8px;border:1px solid var(--mc-line);color:var(--mc-dim);
   text-decoration:none;font-size:12px;font-weight:600;transition:all .16s}
@@ -5333,6 +5338,26 @@ function canPriv(privilege){
   var server=serversByName[activeServer];
   return !!(server&&server.privileges&&server.privileges.indexOf(privilege)!==-1);
 }
+function discordAvatarUrl(user){
+  var avatar=String(user&&user.avatar||'').trim();
+  if(!avatar)return '';
+  try{
+    var parsed=new URL(avatar,window.location.href);
+    if(parsed.protocol==='https:'&&parsed.hostname==='cdn.discordapp.com'&&parsed.pathname.indexOf('/avatars/')===0)return parsed.href;
+  }catch(e){}
+  if(/^[A-Za-z0-9_]+$/.test(avatar)&&/^\d+$/.test(String(user&&user.id||''))){
+    var extension=avatar.indexOf('a_')===0?'gif':'png';
+    return 'https://cdn.discordapp.com/avatars/'+encodeURIComponent(user.id)+'/'+encodeURIComponent(avatar)+'.'+extension+'?size=64';
+  }
+  return '';
+}
+function headerAvatarHtml(user){
+  var label=String(user&& (user.display_name||user.username)||'?').trim();
+  var initial=escapeHtml((label||'?').slice(0,1).toUpperCase());
+  var avatar=discordAvatarUrl(user);
+  if(!avatar)return '<span class="user-avatar-wrap"><span class="user-avatar-fallback" aria-hidden="true">'+initial+'</span></span>';
+  return '<span class="user-avatar-wrap"><img src="'+escapeAttr(avatar)+'" alt="" referrerpolicy="no-referrer" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="user-avatar-fallback" aria-hidden="true" hidden>'+initial+'</span></span>';
+}
 async function checkAuth(){
   try{
     var response=await fetch('/api/auth/me',{credentials:'include'});
@@ -5342,9 +5367,8 @@ async function checkAuth(){
     document.getElementById('consoleWrap').innerHTML='<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;gap:16px"><div style="font-size:18px;color:rgba(255,255,255,.4)">Login to access servers</div><a href="/api/auth/login" style="padding:12px 24px;border-radius:12px;border:1.5px solid rgba(88,101,242,.4);background:transparent;color:rgba(88,101,242,.8);font-size:14px;font-weight:600;text-decoration:none;font-family:inherit;transition:all .3s;display:flex;align-items:center;gap:8px">Login with Discord</a></div>';
     return false;
   }
-  var avatar=userInfo.avatar?'<img src="https://cdn.discordapp.com/avatars/'+userInfo.id+'/'+userInfo.avatar+'.png">':'';
   var websiteLink=userInfo.mc_authorized?'<a class="nav-link" href="/">Website</a>':'';
-  document.getElementById('userInfo').innerHTML=avatar+'<span class="name">'+userInfo.username+'</span>'+websiteLink;
+  document.getElementById('userInfo').innerHTML=headerAvatarHtml(userInfo)+'<span class="name">'+escapeHtml(userInfo.username||'')+'</span>'+websiteLink;
   var createEl=document.getElementById('createServer');if(createEl)createEl.style.display=(userInfo.mc_create||userInfo.mc_admin)?'':'none';
   var accessEl=document.getElementById('globalAccessBtn');if(accessEl)accessEl.style.display=userInfo.mc_admin?'':'none';
   var mcpEl=document.getElementById('mcpBtn');if(mcpEl)mcpEl.style.display=userInfo.mc_owner?'':'none';
