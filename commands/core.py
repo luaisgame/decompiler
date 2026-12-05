@@ -2142,6 +2142,7 @@ mc_players_locks = {}
 mc_discord_profile_cache = {}
 mc_bans_cache = {}
 mc_skin_cache = {}
+mc_admin_viewers = {}
 mc_line_counters = {}        # server name -> monotonic console line number
 mc_restart_tasks = {}        # server name -> crash-restart task
 mc_restart_attempts = {}     # server name -> consecutive restart failures
@@ -2291,12 +2292,19 @@ def _mc_get_servers():
             running = name in mc_processes and mc_processes[name] is not None and mc_processes[name].returncode is None
             loader = _mc_loader_of(path)
             version = _mc_version_of(path)
+            icon_path = os.path.join(path, "server-icon.png")
+            icon_exists = os.path.isfile(icon_path)
+            try:
+                icon_updated = int(os.path.getmtime(icon_path) * 1000) if icon_exists else 0
+            except OSError:
+                icon_updated = 0
             servers.append({
                 "name": name,
                 "running": running,
                 "loader": loader,
                 "version": version,
-                "icon": os.path.isfile(os.path.join(path, "server-icon.png")),
+                "icon": icon_exists,
+                "icon_updated": icon_updated,
             })
     return servers
 
@@ -3350,6 +3358,68 @@ def _mc_get_server_bans(server_name):
     mc_bans_cache[server_name] = (time.monotonic(), result)
     return result
 
+async def mc_api_online_players(request):
+    """Small sidebar payload: live players only, with skin-aware head sources."""
+    name = request.query.get("name", "")
+    if not _mc_can(request, name, "players"):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    server_dir = _mc_safe_server_dir(name)
+    if not server_dir:
+        return web.json_response({"error": "Server not found"}, status=404)
+    online = await _mc_get_live_players(name)
+    players = []
+    for player_name in online:
+        custom_skin = bool(_mc_find_skin_url(server_dir, player_name))
+        players.append({
+            "name": player_name,
+            "skin": custom_skin,
+            "head": f"https://mc-heads.net/avatar/{quote(player_name)}/48",
+        })
+    return web.json_response({"server": name, "count": len(players), "players": players})
+
+
+def _mc_admin_viewers_snapshot(now=None):
+    now = time.monotonic() if now is None else now
+    for key, viewer in list(mc_admin_viewers.items()):
+        if now - viewer.get("last_seen", 0) > 20:
+            mc_admin_viewers.pop(key, None)
+    unique = {}
+    for viewer in mc_admin_viewers.values():
+        user_id = str(viewer.get("user_id") or "")
+        if user_id:
+            unique[user_id] = str(viewer.get("name") or user_id)
+    names = sorted(unique.values(), key=str.casefold)
+    return {"count": len(names), "viewers": names}
+
+
+async def mc_api_admin_viewers(request):
+    """Track only focused, visible tabs belonging to global admins."""
+    if not _is_mc_admin(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+    client_id = str(data.get("client_id") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", client_id):
+        return web.json_response({"error": "Invalid client id"}, status=400)
+    user = _get_user_info(request) or {}
+    user_id = str(user.get("id") or "")
+    key = (user_id, client_id)
+    focused = bool(data.get("focused"))
+    if focused:
+        mc_admin_viewers[key] = {
+            "user_id": user_id,
+            "name": str(user.get("username") or user.get("global_name") or user_id),
+            "last_seen": time.monotonic(),
+        }
+    else:
+        mc_admin_viewers.pop(key, None)
+    return web.json_response(_mc_admin_viewers_snapshot())
+
+
 async def mc_api_players(request):
     name = request.query.get("name", "")
     if not _mc_can(request, name, "players"):
@@ -4266,7 +4336,14 @@ async def mc_api_tunnel(request):
         if not server_dir:
             return web.json_response({"error": "Server not found"}, status=404)
         from . import playit_setup
-        state = playit_setup.load_state(server_dir)
+        try:
+            state = await asyncio.to_thread(
+                playit_setup.adopt_existing_tunnel, server_dir, name)
+        except Exception as e:
+            print(f"[TUNNEL] discovery failed for {name}: {e}")
+            state = playit_setup.load_state(server_dir)
+            if not state:
+                return web.json_response({"error": str(e)}, status=502)
         return web.json_response({"exists": bool(state), **(state or {})})
 
     data = await request.json()
@@ -4293,7 +4370,7 @@ async def mc_api_tunnel(request):
     if not re.match(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", subdomain):
         return web.json_response({"error": "Invalid tunnel subdomain"}, status=400)
     try:
-        if state:
+        if state and state.get("auto_domain") and state.get("port"):
             # Existing tunnel: just re-point the DNS at the new subdomain/domain.
             new_state = await asyncio.to_thread(
                 playit_setup.update_tunnel_subdomain, server_dir, subdomain, domain)
@@ -4393,7 +4470,14 @@ async def mc_api_icon(request):
     icon_path = _mc_resolve_server_path(server_dir, "server-icon.png")
     if not icon_path or not os.path.isfile(icon_path):
         return web.Response(status=404)
-    return web.FileResponse(icon_path, headers={"Cache-Control": "no-cache"})
+    return web.FileResponse(
+        icon_path,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 async def mc_api_upload_icon(request):
     reader = await request.multipart()
@@ -4659,6 +4743,10 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .server-item.active{background:rgba(0,220,120,.06);border-color:rgba(0,220,120,.15)}
 .server-item .name{font-size:13px;font-weight:500;color:rgba(255,255,255,.8)}
 .server-item .server-icon{width:32px;height:32px;border-radius:7px;object-fit:cover;background:rgba(255,255,255,.05);flex-shrink:0;margin-right:9px}
+.server-icon-wrap{position:relative;display:block;width:34px;height:34px;flex:0 0 34px;margin-right:10px;border-radius:9px;overflow:hidden;background:rgba(255,255,255,.05)}
+.server-icon-wrap .server-icon{position:absolute;inset:0;width:100%;height:100%;margin:0;border-radius:inherit;object-fit:cover;z-index:1}
+.server-icon-fallback{position:absolute;inset:0;display:grid;place-items:center;border-radius:inherit;background:linear-gradient(145deg,#29303b,#161a21);color:#cbd5e1;font-size:13px;font-weight:750}
+.server-icon-fallback[hidden],.sidebar-head-fallback[hidden]{display:none!important}
 .loader-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(255,255,255,.05);color:rgba(255,255,255,.3);text-transform:uppercase;letter-spacing:.5px;margin-left:auto;margin-right:6px}
 .server-item.active .loader-tag{color:rgba(255,255,255,.5)}
 .server-item.active .name{color:#fff}
@@ -4891,6 +4979,11 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .topbar .nav-link{padding:7px 13px;border-radius:8px;border:1px solid var(--mc-line);color:var(--mc-dim);
   text-decoration:none;font-size:12px;font-weight:600;transition:all .16s}
 .topbar .nav-link:hover{background:rgba(255,255,255,.05);color:#fff;border-color:rgba(255,255,255,.16)}
+.admin-viewers{align-items:center;gap:7px;max-width:min(420px,40vw);padding:6px 10px;border:1px solid rgba(96,165,250,.22);
+  border-radius:999px;background:rgba(96,165,250,.06);color:#bfdbfe;font-size:11px;white-space:nowrap;overflow:hidden}
+.admin-viewers .presence-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:#60a5fa;box-shadow:0 0 7px rgba(96,165,250,.55)}
+.admin-viewers .presence-count{font-weight:750;color:#fff}
+.admin-viewers .presence-names{min-width:0;overflow:hidden;text-overflow:ellipsis;color:#9fb7d2}
 
 /* sidebar */
 .sidebar{width:236px;background:rgba(10,11,16,.78);border-right:1px solid var(--mc-line);
@@ -4908,6 +5001,19 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .server-item.active .loader-tag{color:var(--mc-dim)}
 .server-item .dot.on{background:#22c55e;box-shadow:0 0 8px rgba(34,197,94,.6)}
 .server-item .dot.off{background:rgba(255,255,255,.14)}
+.sidebar-online{flex:0 0 auto;max-height:34%;min-height:84px;overflow:hidden;border-top:1px solid var(--mc-line-soft);padding:10px 10px 8px}
+.sidebar-online-title{display:flex;align-items:center;justify-content:space-between;margin:0 4px 8px;color:var(--mc-faint);
+  font-size:10px;font-weight:750;letter-spacing:1.2px;text-transform:uppercase}
+.sidebar-player-count{min-width:20px;padding:2px 6px;border-radius:999px;background:rgba(34,197,94,.1);color:#86efac;
+  font-size:10px;text-align:center;letter-spacing:0}
+.sidebar-player-list{display:grid;gap:4px;max-height:calc(34vh - 42px);overflow-y:auto}
+.sidebar-player{display:flex;align-items:center;gap:8px;min-width:0;padding:5px 7px;border-radius:8px;background:rgba(255,255,255,.025)}
+.sidebar-player:hover{background:rgba(255,255,255,.06)}
+.sidebar-player-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#d9e0e8;font-size:11.5px}
+.sidebar-player-head{position:relative;width:28px;height:28px;flex:0 0 28px;overflow:hidden;border-radius:5px;background:#1a1d24;image-rendering:pixelated}
+.sidebar-player-head img,.sidebar-player-head canvas{position:absolute;inset:0;width:28px;height:28px;object-fit:cover;image-rendering:pixelated}
+.sidebar-head-fallback{position:absolute;inset:0;display:grid;place-items:center;background:#252a33;color:#c5d0dc;font-size:12px;font-weight:700}
+.sidebar-player-empty{padding:8px 4px;color:var(--mc-faint);font-size:11px}
 
 .sidebar-bottom{padding:10px;border-top:1px solid var(--mc-line-soft)}
 .sidebar-bottom input,.sidebar-bottom select{width:100%;padding:9px 11px;border-radius:9px;border:1px solid var(--mc-line);
@@ -4924,9 +5030,10 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
   backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);gap:12px;flex-wrap:wrap}
 .console-header .server-name{font-size:16px;font-weight:650;color:#fff;display:flex;align-items:center;gap:9px}
 .console-header .server-name::before{content:"";width:8px;height:8px;border-radius:50%;background:#22c55e;box-shadow:0 0 8px rgba(34,197,94,.6)}
-.console-header .actions{display:flex;gap:7px;flex-wrap:wrap}
-.console-header .actions button{padding:7px 13px;border-radius:8px;border:1px solid var(--mc-line);background:rgba(255,255,255,.02);
-  color:var(--mc-dim);font-size:12px;font-weight:550;transition:all .16s}
+.console-header .actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.console-header .actions button{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 10px;border-radius:8px;border:1px solid var(--mc-line);background:rgba(255,255,255,.02);
+  color:var(--mc-dim);font-size:11.5px;font-weight:600;transition:all .16s;white-space:nowrap}
+.console-header .actions .toolbar-icon{display:block;width:13px;height:13px;flex:0 0 13px}
 .console-header .actions button:hover{background:rgba(255,255,255,.06);color:#fff;border-color:rgba(255,255,255,.16)}
 .console-header .actions .start{border-color:rgba(34,197,94,.3);color:#4ade80;background:rgba(34,197,94,.07)}
 .console-header .actions .start:hover{background:rgba(34,197,94,.16);border-color:rgba(34,197,94,.5);color:#86efac}
@@ -4952,6 +5059,11 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 .console-header .actions .backups:hover,.console-header .actions .backups.active{background:rgba(96,165,250,.12);border-color:rgba(96,165,250,.5);color:#bfdbfe}
 .console-header .actions .shield{border-color:rgba(34,211,238,.3);color:#67e8f9}
 .console-header .actions .shield:hover,.console-header .actions .shield.active{background:rgba(34,211,238,.12);border-color:rgba(34,211,238,.5);color:#a5f3fc}
+.console-header .actions .tunnel{border-color:rgba(167,139,250,.3);color:#c4b5fd;background:rgba(167,139,250,.045)}
+.console-header .actions .tunnel:hover,.console-header .actions .tunnel.active{background:rgba(167,139,250,.12);border-color:rgba(167,139,250,.5);color:#ddd6fe}
+.console-header .actions .rename{border-color:rgba(251,191,36,.28);color:#fbbf24}
+.console-header .actions .rename:hover{background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.5);color:#fde68a}
+.console-header .actions .live{border-color:rgba(236,72,153,.32);color:#f472b6;background:rgba(236,72,153,.07)}
 .shield-panel{border-bottom:1px solid rgba(34,211,238,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:240px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .backups-panel{border-bottom:1px solid rgba(96,165,250,.08);background:rgba(13,13,20,.9);padding:12px 20px;flex-shrink:0;max-height:280px;overflow-y:auto;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 .backup-act{padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:rgba(255,255,255,.65);font-size:11px;cursor:pointer;font-family:inherit;transition:all .15s;white-space:nowrap}
@@ -5169,15 +5281,19 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 <div class="topbar">
   <div class="logo"><span class="lua">MC</span> Console</div>
   <a class="nav-link" href="https://storage.luaisgame.com/" target="_blank" rel="noopener">&#8592; Storage</a>
-  <a class="nav-link" href="https://dm.luaisgame.com/" target="_blank" rel="noopener">💬 DM</a>
   <a class="nav-link" id="globalAccessBtn" href="#" style="display:none" onclick="openGlobalAccess();return false">Access</a>
   <a class="nav-link" id="mcpBtn" href="#" style="display:none" onclick="openMcpToken();return false">AI&nbsp;MCP</a>
+  <div class="admin-viewers" id="adminViewers" style="display:none" aria-live="polite"></div>
   <div class="user" id="userInfo"></div>
 </div>
 <div class="main">
   <div class="sidebar">
     <div class="title">Servers</div>
     <div class="server-list" id="serverList"></div>
+    <div class="sidebar-online" id="sidebarOnline">
+      <div class="sidebar-online-title"><span>Players</span><span class="sidebar-player-count" id="sidebarPlayerCount">0</span></div>
+      <div class="sidebar-player-list" id="sidebarPlayerList"><div class="sidebar-player-empty">Select a server</div></div>
+    </div>
     <div class="sidebar-bottom" id="createServer" style="display:none">
       <input type="text" id="newServerName" placeholder="New server name..." onkeydown="if(event.key==='Enter')createServer()">
       <select id="loaderSelect"><option value="fabric">Fabric</option><option value="forge">Forge</option><option value="paper">Paper</option></select>
@@ -5211,6 +5327,7 @@ body{background:var(--mc-bg);color:var(--mc-txt);font-family:var(--mc-font);lett
 <script>
 var userInfo=null,activeServer=null,ws=null,autoScroll=true;
 var serversByName={},canCreateServer=false;
+var sidebarPlayersBusy=false,sidebarPlayersTimer=null;
 var MC_PRIVILEGES=['start','stop','console','command','files','mods','backup','version','players','icon','delete','access'];
 var MC_PRIVILEGE_LABELS={start:'Start',stop:'Stop',console:'View console',command:'Send commands',files:'Files',mods:'Mods',backup:'Backups',version:'Version',players:'Players & bans',icon:'Icon',delete:'Delete server',access:'Manage access'};
 function canPriv(privilege){
@@ -5234,6 +5351,8 @@ async function checkAuth(){
   var createEl=document.getElementById('createServer');if(createEl)createEl.style.display=(userInfo.mc_create||userInfo.mc_admin)?'':'none';
   var accessEl=document.getElementById('globalAccessBtn');if(accessEl)accessEl.style.display=userInfo.mc_admin?'':'none';
   var mcpEl=document.getElementById('mcpBtn');if(mcpEl)mcpEl.style.display=userInfo.mc_owner?'':'none';
+  startAdminPresence();
+  startSidebarPlayerPolling();
   return true;
 }
  function loadServers(after){
@@ -5243,18 +5362,115 @@ async function checkAuth(){
     serversByName={};
     var el=document.getElementById('serverList');if(!el)return;el.innerHTML='';
     (d.servers||[]).forEach(function(s){
-      serversByName[s.name]=s;
-      var item=document.createElement('div');
-      item.className='server-item'+(activeServer===s.name?' active':'');
-       var icon=s.icon?'<img class="server-icon" src="/api/mc/icon?name='+encodeURIComponent(s.name)+'" alt="">':'';
-       item.innerHTML=icon+'<span class="name">'+escapeHtml(s.name)+'<small style="display:block;color:rgba(255,255,255,.35);font-size:10px">'+(s.version||'auto')+'</small></span><span class="loader-tag">'+s.loader+'</span><span class="dot '+(s.running?'on':'off')+'"></span>';
+       serversByName[s.name]=s;
+       var item=document.createElement('div');
+       item.className='server-item'+(activeServer===s.name?' active':'');
+         var fallback='<span class="server-icon-fallback" aria-hidden="true"'+(s.icon?' hidden':'')+'>'+escapeHtml((s.name||'?').slice(0,1).toUpperCase())+'</span>';
+         var icon=s.icon?'<span class="server-icon-wrap"><img class="server-icon" src="/api/mc/icon?name='+encodeURIComponent(s.name)+'&v='+encodeURIComponent(s.icon_updated||0)+'" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false">'+fallback+'</span>':'<span class="server-icon-wrap">'+fallback+'</span>';
+        item.innerHTML=icon+'<span class="name">'+escapeHtml(s.name)+'<small style="display:block;color:rgba(255,255,255,.35);font-size:10px">'+(s.version||'auto')+'</small></span><span class="loader-tag">'+s.loader+'</span><span class="dot '+(s.running?'on':'off')+'"></span>';
       item.onclick=function(){selectServer(s.name)};
       el.appendChild(item);
     });
     var createEl=document.getElementById('createServer');
     if(createEl)createEl.style.display=(userInfo&&(userInfo.mc_create||userInfo.mc_admin))?'':'none';
+    if(activeServer)refreshSidebarPlayers();
     if(typeof after==='function')after();
   });
+}
+function sidebarPlayerFallback(name){
+  return '<span class="sidebar-head-fallback" hidden>'+escapeHtml((name||'?').slice(0,1).toUpperCase())+'</span>';
+}
+function renderSidebarPlayers(data){
+  var panel=document.getElementById('sidebarOnline');
+  var count=document.getElementById('sidebarPlayerCount');
+  var list=document.getElementById('sidebarPlayerList');
+  if(!panel||!count||!list)return;
+  panel.style.display='';
+  var players=data.players||[];
+  count.textContent=String(data.count==null?players.length:data.count);
+  if(data.error){
+    list.innerHTML='<div class="sidebar-player-empty">'+escapeHtml(data.error)+'</div>';
+    return;
+  }
+  if(!players.length){
+    list.innerHTML='<div class="sidebar-player-empty">No players online</div>';
+    return;
+  }
+  list.innerHTML=players.map(function(player){
+    var initial=escapeHtml((player.name||'?').slice(0,1).toUpperCase());
+    var src=player.skin
+      ?'/api/mc/player-skin?server='+encodeURIComponent(activeServer)+'&player='+encodeURIComponent(player.name)
+      :player.head;
+    var head=player.skin
+      ?'<canvas class="player-head sidebar-player-skin" width="48" height="48" data-skin="'+escapeAttr(src)+'" data-fallback="'+initial+'"></canvas>'+sidebarPlayerFallback(player.name)
+      :'<img src="'+escapeAttr(src)+'" alt="" onerror="this.hidden=true;if(this.nextElementSibling)this.nextElementSibling.hidden=false">'+sidebarPlayerFallback(player.name);
+    return '<div class="sidebar-player" title="'+escapeAttr(player.name)+'"><span class="sidebar-player-head">'+head+'</span><span class="sidebar-player-name">'+escapeHtml(player.name)+'</span></div>';
+  }).join('');
+  renderSkinHeads();
+}
+function refreshSidebarPlayers(){
+  if(sidebarPlayersBusy||!activeServer||document.visibilityState==='hidden')return;
+  var panel=document.getElementById('sidebarOnline');
+  var list=document.getElementById('sidebarPlayerList');
+  var count=document.getElementById('sidebarPlayerCount');
+  if(!panel||!list||!count)return;
+  if(!canPriv('players')){
+    panel.style.display='';
+    count.textContent='—';
+    list.innerHTML='<div class="sidebar-player-empty">Player access not granted</div>';
+    return;
+  }
+  var server=activeServer;
+  sidebarPlayersBusy=true;
+  fetch('/api/mc/online-players?name='+encodeURIComponent(server),{credentials:'include'})
+    .then(function(r){return r.json()})
+    .then(function(d){if(server===activeServer)renderSidebarPlayers(d)})
+    .catch(function(){if(server===activeServer)renderSidebarPlayers({players:[],error:'Could not load players'})})
+    .finally(function(){sidebarPlayersBusy=false});
+}
+function startSidebarPlayerPolling(){
+  if(sidebarPlayersTimer)return;
+  sidebarPlayersTimer=setInterval(refreshSidebarPlayers,5000);
+}
+var adminPresenceClientId=(window.crypto&&window.crypto.randomUUID)?window.crypto.randomUUID():('tab-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2));
+var adminPresenceTimer=null,adminPresenceBusy=false,adminPresenceEventsBound=false;
+function renderAdminPresence(data){
+  var el=document.getElementById('adminViewers');
+  if(!el)return;
+  var names=data.viewers||[],count=Number(data.count)||0;
+  var list=names.length?names.join(', '):'none';
+  el.title=names.length?'Focused admin tabs: '+list:'No admins are viewing right now';
+  el.innerHTML='<span class="presence-dot"></span><span class="presence-count">'+count+'</span><span>admin'+(count===1?'':'s')+' viewing</span><span class="presence-names">'+escapeHtml(list)+'</span>';
+}
+function pulseAdminPresence(useBeacon){
+  if(!userInfo||!userInfo.mc_admin)return;
+  var focused=document.visibilityState==='visible'&&document.hasFocus();
+  var body=JSON.stringify({client_id:adminPresenceClientId,focused:focused});
+  if(useBeacon&&navigator.sendBeacon){
+    navigator.sendBeacon('/api/mc/admin-viewers',new Blob([body],{type:'application/json'}));
+    return;
+  }
+  if(adminPresenceBusy)return;
+  adminPresenceBusy=true;
+  fetch('/api/mc/admin-viewers',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'include',body:body})
+    .then(function(r){return r.ok?r.json():null})
+    .then(function(d){if(d)renderAdminPresence(d)})
+    .catch(function(){})
+    .finally(function(){adminPresenceBusy=false});
+}
+function startAdminPresence(){
+  if(!userInfo||!userInfo.mc_admin)return;
+  var el=document.getElementById('adminViewers');
+  if(el)el.style.display='flex';
+  pulseAdminPresence(false);
+  if(!adminPresenceTimer)adminPresenceTimer=setInterval(function(){pulseAdminPresence(false)},5000);
+  if(!adminPresenceEventsBound){
+    adminPresenceEventsBound=true;
+    document.addEventListener('visibilitychange',function(){pulseAdminPresence(document.visibilityState==='hidden')});
+    window.addEventListener('focus',function(){pulseAdminPresence(false)});
+    window.addEventListener('blur',function(){pulseAdminPresence(true)});
+    window.addEventListener('pagehide',function(){pulseAdminPresence(true)});
+  }
 }
 function createServer(){
   var inp=document.getElementById('newServerName');
@@ -5286,22 +5502,44 @@ function loadVersions(){
 }
 var lastConsoleN=0;
 var lastWSServer='';
+var TOOLBAR_ICONS={
+  play:'<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/>',
+  stop:'<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>',
+  screen:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4M9 10l3-2 3 2v3H9z"/>',
+  mods:'<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="m4.5 7.7 7.5 4.2 7.5-4.2M12 12v9"/>',
+  folder:'<path d="M3 6.5h7l2 2h9v9.5H3z"/><path d="M3 8.5V5h7l2 2"/>',
+  players:'<circle cx="9" cy="8" r="3"/><path d="M3.5 20v-1.5a5.5 5.5 0 0 1 11 0V20zM16 5.5a3 3 0 0 1 0 5.8M17 14a5 5 0 0 1 3.5 4.8V20"/>',
+  access:'<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 1.5 1.5-2 2L17 10l-3.2 3.2"/>',
+  backups:'<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 4v5h8V4M8 14h8M10 17h4"/>',
+  version:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  shield:'<path d="M12 3 20 6v5c0 5-3.4 8.5-8 10-4.6-1.5-8-5-8-10V6z"/><path d="m9 12 2 2 4-4"/>',
+  tunnel:'<circle cx="6" cy="12" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="m8 11 8-4M8 13l8 4"/>',
+  image:'<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m21 15-5-5L5 20"/>',
+  rename:'<path d="m4 16.5-.8 4.3 4.3-.8L20 7.5 16.5 4z"/><path d="m14.5 6 3.5 3.5"/>',
+  delete:'<path d="M4 7h16M10 11v6M14 11v6M5.5 7l1 14h11l1-14M9 7V4h6v3"/>'
+};
+function toolbarIcon(name){
+  return '<svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(TOOLBAR_ICONS[name]||'')+'</svg>';
+}
+function toolbarButton(cls,id,action,icon,label){
+  return '<button class="'+cls+'"'+(id?' id="'+id+'"':'')+' title="'+label+'" aria-label="'+label+'" onclick="'+escapeAttr(action)+'">'+toolbarIcon(icon)+'<span>'+label+'</span></button>';
+}
 function consoleShell(name){
   var h='<div class="console-header"><div class="server-name">'+escapeHtml(name)+'<span class="ws-status" id="wsStatus"><span class="ws-dot"></span>Connecting\u2026</span></div><div class="actions">';
-  if(canPriv('start'))h+='<button class="start" onclick="startServer()">Start</button>';
-  if(canPriv('stop'))h+='<button class="stop" onclick="stopServer()">Stop</button>';
-  if(userInfo&&userInfo.mc_owner)h+='<button class="live" id="ssBtn" onclick="openSS()"><span class="live-dot"></span>Screenshare</button>';
-  if(canPriv('mods'))h+='<button class="mods" id="modsBtn" onclick="toggleMods()">Mods</button>';
-  if(canPriv('files'))h+='<button class="files" onclick="openFiles()">Folders</button>';
-  if(canPriv('players'))h+='<button class="people" onclick="openPeople()">People</button>';
-  if(canPriv('access'))h+='<button class="access" onclick="openAccess()">Access</button>';
-  if(canPriv('backup'))h+='<button class="backups" id="backupsBtn" onclick="toggleBackups()">Backups</button>';
-  if(canPriv('version'))h+='<button class="version" onclick="changeServerVersion()">Version</button>';
-  if(canPriv('version'))h+='<button class="shield" id="shieldBtn" onclick="toggleShield()">Shield</button>';
-  if(canPriv('version'))h+='<button class="shield" id="tunnelBtn" onclick="toggleTunnel()">Tunnel</button>';
-  if(canPriv('icon'))h+='<button class="icon-upload" onclick="document.getElementById(\'serverIconInput\').click()">Icon</button>';
-  if(canPriv('delete'))h+='<button class="rename" onclick="renameServer()">Rename</button>';
-  if(canPriv('delete'))h+='<button class="delete" onclick="deleteServer()">Delete</button>';
+  if(canPriv('start'))h+=toolbarButton('start','','startServer()','play','Start');
+  if(canPriv('stop'))h+=toolbarButton('stop','','stopServer()','stop','Stop');
+  if(userInfo&&userInfo.mc_owner)h+=toolbarButton('live','ssBtn','openSS()','screen','Screenshare');
+  if(canPriv('mods'))h+=toolbarButton('mods','modsBtn','toggleMods()','mods','Mods');
+  if(canPriv('files'))h+=toolbarButton('files','','openFiles()','folder','Folders');
+  if(canPriv('players'))h+=toolbarButton('people','','openPeople()','players','Players');
+  if(canPriv('access'))h+=toolbarButton('access','','openAccess()','access','Access');
+  if(canPriv('backup'))h+=toolbarButton('backups','backupsBtn','toggleBackups()','backups','Backups');
+  if(canPriv('version'))h+=toolbarButton('version','','changeServerVersion()','version','Version');
+  if(canPriv('version'))h+=toolbarButton('shield','shieldBtn','toggleShield()','shield','Shield');
+  if(canPriv('version'))h+=toolbarButton('tunnel','tunnelBtn','toggleTunnel()','tunnel','Tunnel');
+  if(canPriv('icon'))h+=toolbarButton('icon-upload','','document.getElementById("serverIconInput").click()','image','Icon');
+  if(canPriv('delete'))h+=toolbarButton('rename','','renameServer()','rename','Rename');
+  if(canPriv('delete'))h+=toolbarButton('delete','','deleteServer()','delete','Delete');
   h+='<input id="serverIconInput" type="file" accept="image/*" style="display:none" onchange="openIconCrop(this)"></div></div>';
   h+='<div class="mods-panel" id="modsPanel" style="display:none"></div>';
   h+='<div class="backups-panel" id="backupsPanel" style="display:none"></div>';
@@ -5927,8 +6165,11 @@ function loadTunnel(){
   fetch('/api/mc/tunnel?name='+encodeURIComponent(activeServer),{credentials:'include'}).then(function(r){return r.json()}).then(function(d){
     if(d.error){panel.innerHTML='<div class="no-mods">'+escapeHtml(d.error)+'</div>';return}
     var state=d.exists
-      ?'<span style="color:#86efac">Online \u2014 players join via <b>'+escapeHtml(d.address||'')+'</b> <span style="color:rgba(255,255,255,.35)">('+escapeHtml(d.auto_domain||'')+':'+escapeHtml(String(d.port||''))+')</span></span>'
+      ?'<span style="color:#86efac">'+(d.detected?'Existing tunnel detected \u2014 ':'Online \u2014 ')+'players join via <b>'+escapeHtml(d.address||'')+'</b> <span style="color:rgba(255,255,255,.35)">('+escapeHtml(d.auto_domain||'')+':'+escapeHtml(String(d.port||''))+')</span></span>'
       :'<span style="color:#fbbf24">No tunnel \u2014 the server is only reachable on your LAN</span>';
+    var dnsNote=d.dns_mode==='playit-delegated'
+      ?'DNS is already delegated to Playit; that existing configuration is preserved.'
+      :'Creates or reuses a playit.gg tunnel and points &lt;subdomain&gt; at it via Cloudflare (SRV + CNAME). The subdomain or domain can be changed any time.';
     panel.innerHTML='<div class="mods-title"><span>playit.gg tunnel</span></div>'
       +'<div class="no-mods" style="margin-bottom:8px">'+state+'</div>'
       +'<div class="mod-item"><div style="flex:1;padding-right:10px;min-width:0"><input type="text" id="tunnelSub" placeholder="subdomain" value="'+escapeAttr(d.subdomain||activeServer)+'" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);color:#fff;font-size:12px;font-family:inherit;outline:none"></div>'
@@ -5936,7 +6177,7 @@ function loadTunnel(){
       +'<button class="backup-act" onclick="setTunnel()">'+(d.exists?'Update domain':'Create tunnel')+'</button>'
       +(d.exists?'<button class="backup-act danger" onclick="removeTunnel()">Remove</button>':'')
       +'</div>'
-      +'<div class="no-mods">Creates a playit.gg tunnel and points &lt;subdomain&gt; at it via Cloudflare (SRV + CNAME, automatic). The subdomain or domain can be changed any time \u2014 DNS re-points on save.</div>';
+      +'<div class="no-mods">'+dnsNote+'</div>';
   }).catch(function(){panel.innerHTML='<div class="no-mods">Could not load tunnel settings.</div>'});
 }
 function setTunnel(){
@@ -6047,6 +6288,10 @@ function renderSkinHeads(){
     var image=new Image();image.onload=function(){
       var ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;
       ctx.clearRect(0,0,48,48);ctx.drawImage(image,8,8,8,8,0,0,48,48);ctx.drawImage(image,40,8,8,8,0,0,48,48);
+    };image.onerror=function(){
+      canvas.hidden=true;
+      var fallback=canvas.nextElementSibling;
+      if(fallback)fallback.hidden=false;
     };image.src=canvas.dataset.skin;
   });
 }
@@ -8161,6 +8406,7 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_post("/api/mc/permissions", mc_api_add_permission)
     app.router.add_delete("/api/mc/permissions", mc_api_remove_permission)
     app.router.add_get("/api/mc/players", mc_api_players)
+    app.router.add_get("/api/mc/online-players", mc_api_online_players)
     app.router.add_get("/api/mc/player-skin", mc_api_player_skin)
     app.router.add_get("/api/mc/player", mc_api_player)
     app.router.add_post("/api/mc/player-action", mc_api_player_action)
@@ -8196,6 +8442,7 @@ async def start_local_server(host="127.0.0.1", port=5000):
     app.router.add_post("/api/mc/files/delete-many", mc_api_files_delete_many)
     app.router.add_get("/api/mc/files/download-many", mc_api_files_download_many)
     app.router.add_post("/api/mc/files/upload", mc_api_upload_files)
+    app.router.add_post("/api/mc/admin-viewers", mc_api_admin_viewers)
     # MCP: owner-minted bearer token -> AI clients drive the panel over JSON-RPC.
     from . import mcp_server as _mcp_server
     _mcp_server.register(app)

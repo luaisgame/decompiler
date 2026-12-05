@@ -11,18 +11,26 @@ subdomain of luau.online / luaisgame.com to it, fully automatic:
                      type just the domain) plus one CNAME record (DNS-only)
                      pointing at the tunnel's auto-domain.
 
-Credentials live on the server next to bot.py, never in this repo:
-  cloudflare_token.txt  - Cloudflare API token (Zone.DNS edit, both zones)
-  playit_session.txt    - playit.gg web session key (write access)
+Credentials are DPAPI-encrypted for the Windows account running the bot and
+live next to bot.py, never in this repo:
+  cloudflare_token.dpapi      - Cloudflare API token
+  playit_session.dpapi        - playit.gg web session key
+  playit_credentials.dpapi    - Playit email/password for session refresh
+Legacy plaintext token files are encrypted and removed when first read.
 
 Per-server state is stored in <server>/.playit (JSON):
   {"tunnel_id", "auto_domain", "port", "domain", "subdomain", "address",
    "srv_record_id", "cname_record_id"}
 """
 
+import base64
+import ctypes
 import json
 import os
+import re
+import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -33,6 +41,15 @@ PLAYIT_API = "https://api.playit.gg"
 CF_API = "https://api.cloudflare.com/client/v4"
 
 PLAYIT_AGENT_SECRET_FILE = r"C:\ProgramData\playit_gg\playit.toml"
+PLAYIT_CREDENTIALS_FILE = "playit_credentials.dpapi"
+PLAYIT_SESSION_FILE = "playit_session.dpapi"
+CF_TOKEN_FILE = "cloudflare_token.dpapi"
+_PLAYIT_CREDENTIALS_LOCK = threading.RLock()
+_PLAYIT_DATA_LOCK = threading.RLock()
+_PLAYIT_SESSION_EXPIRED = {"AuthRequired", "SessionExpired", "InvalidToken", "NoLongerValid"}
+_PLAYIT_CACHE_TTL = 20
+_PLAYIT_RUNDATA_CACHE = {"at": 0.0, "data": None}
+_PLAYIT_TUNNELS_CACHE = {"at": 0.0, "data": None}
 
 CF_ZONES = {
     "luau.online": "3bd9bbb14d8e10173a5d305d18896540",
@@ -42,6 +59,110 @@ CF_ZONES = {
 
 class TunnelError(Exception):
     """A tunnel setup/teardown failure, safe to show to the panel."""
+
+
+def _dpapi_transform(data, protect):
+    """Protect/unprotect bytes with Windows DPAPI for the current bot account."""
+    if os.name != "nt":
+        raise TunnelError("DPAPI credential storage is only available on Windows")
+    from ctypes import wintypes
+
+    class DataBlob(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(wintypes.BYTE)),
+        ]
+
+    source_buffer = ctypes.create_string_buffer(data)
+    source = DataBlob(
+        len(data),
+        ctypes.cast(source_buffer, ctypes.POINTER(wintypes.BYTE)),
+    )
+    result = DataBlob()
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    flags = 0x1  # CRYPTPROTECT_UI_FORBIDDEN
+
+    if protect:
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(DataBlob), wintypes.LPCWSTR,
+            ctypes.POINTER(DataBlob), wintypes.LPVOID, wintypes.LPVOID,
+            wintypes.DWORD, ctypes.POINTER(DataBlob),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(source), "playit credentials", None, None, None,
+            flags, ctypes.byref(result),
+        )
+        description = None
+    else:
+        description = wintypes.LPWSTR()
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DataBlob), ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(DataBlob), wintypes.LPVOID, wintypes.LPVOID,
+            wintypes.DWORD, ctypes.POINTER(DataBlob),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(source), ctypes.byref(description), None, None, None,
+            flags, ctypes.byref(result),
+        )
+
+    if not ok:
+        error = ctypes.get_last_error()
+        raise OSError(error, "Windows DPAPI operation failed")
+    try:
+        return ctypes.string_at(result.pbData, result.cbData)
+    finally:
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+        kernel32.LocalFree(ctypes.cast(result.pbData, wintypes.HLOCAL))
+        if description:
+            kernel32.LocalFree(ctypes.cast(description, wintypes.HLOCAL))
+
+
+def _write_dpapi_json(filename, value):
+    path = os.path.join(core.BASE_DIR, filename)
+    encrypted = _dpapi_transform(
+        json.dumps(value, separators=(",", ":")).encode("utf-8"), True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="ascii") as fh:
+        fh.write(base64.b64encode(encrypted).decode("ascii"))
+    os.replace(tmp, path)
+
+
+def _read_dpapi_json(filename):
+    path = os.path.join(core.BASE_DIR, filename)
+    try:
+        with open(path, "r", encoding="ascii") as fh:
+            encrypted = base64.b64decode(fh.read().strip(), validate=True)
+        value = json.loads(_dpapi_transform(encrypted, False).decode("utf-8"))
+        return value if isinstance(value, dict) else None
+    except Exception:
+        return None
+
+
+def save_playit_credentials(email, password):
+    """Persist Playit credentials encrypted for the Windows account running the bot."""
+    email = str(email or "").strip()
+    password = str(password or "")
+    if not email or not password:
+        raise TunnelError("Both Playit email and password are required")
+    _write_dpapi_json(PLAYIT_CREDENTIALS_FILE, {
+        "email": email,
+        "password": password,
+    })
+
+
+def _load_playit_credentials():
+    encrypted = _read_dpapi_json(PLAYIT_CREDENTIALS_FILE)
+    if encrypted and encrypted.get("email") and encrypted.get("password"):
+        return encrypted
+    email = os.environ.get("PLAYIT_EMAIL", "").strip()
+    password = os.environ.get("PLAYIT_PASSWORD", "")
+    if email and password:
+        return {"email": email, "password": password}
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -65,16 +186,6 @@ def _http_json(url, method="POST", payload=None, headers=None, timeout=30):
             raise TunnelError(f"HTTP {exc.code} from {url}")
 
 
-def _secret_file(name):
-    path = os.path.join(core.BASE_DIR, name)
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8") as fh:
-            value = fh.read().strip()
-        if value:
-            return value
-    return os.environ.get(name.upper().replace(".", "_"), "") or ""
-
-
 def _playit_agent_secret():
     """Read the local playit agent's (read-only) secret key."""
     env = os.environ.get("PLAYIT_SECRET_KEY", "").strip()
@@ -93,16 +204,83 @@ def _playit_agent_secret():
     return ""
 
 
+def _read_playit_session():
+    encrypted = _read_dpapi_json(PLAYIT_SESSION_FILE)
+    if encrypted and encrypted.get("session_key"):
+        return str(encrypted["session_key"])
+
+    # Migrate the legacy plaintext token created by older deployments.
+    legacy_path = os.path.join(core.BASE_DIR, "playit_session.txt")
+    try:
+        with open(legacy_path, "r", encoding="utf-8") as fh:
+            session = fh.read().strip()
+        if session and os.name == "nt":
+            try:
+                _write_dpapi_json(PLAYIT_SESSION_FILE, {"session_key": session})
+                os.remove(legacy_path)
+            except Exception as exc:
+                print(f"[TUNNEL] Could not migrate legacy Playit session to DPAPI: {exc}")
+        return session
+    except OSError:
+        return os.environ.get("PLAYIT_SESSION", "").strip()
+
+
+def _save_playit_session(session):
+    session = str(session or "").strip()
+    if not session:
+        raise TunnelError("Playit returned an empty session")
+    _write_dpapi_json(PLAYIT_SESSION_FILE, {"session_key": session})
+    legacy_path = os.path.join(core.BASE_DIR, "playit_session.txt")
+    try:
+        os.remove(legacy_path)
+    except OSError:
+        pass
+
+
+def _refresh_playit_session(expired_session=None):
+    """Re-authenticate only when needed; never persist the password in plaintext."""
+    with _PLAYIT_CREDENTIALS_LOCK:
+        current = _read_playit_session()
+        if current and expired_session and current != expired_session:
+            return current
+
+        credentials = _load_playit_credentials()
+        if not credentials:
+            raise TunnelError(
+                "Playit session expired and no encrypted credentials are configured")
+        response = _http_json(
+            PLAYIT_API + "/login/signin",
+            payload={
+                "email": credentials["email"],
+                "password": credentials["password"],
+            },
+        )
+        if response.get("status") != "success":
+            details = response.get("data", {}) or {}
+            message = details.get("message") or details.get("type") or "login failed"
+            raise TunnelError(f"Playit re-authentication failed: {message}")
+        data = response.get("data", {}) or {}
+        session = data.get("session_key")
+        if not session:
+            raise TunnelError("Playit login did not return a session key")
+        if (data.get("auth") or {}).get("read_only"):
+            raise TunnelError("Playit account session is read-only")
+        _save_playit_session(session)
+        print("[TUNNEL] Refreshed Playit session using encrypted credentials.")
+        return session
+
+
 def _playit_session():
-    """playit.gg web session key with write access (playit_session.txt)."""
-    return _secret_file("playit_session.txt")
+    """Return a live web session, re-authenticating if none is stored."""
+    session = _read_playit_session()
+    return session or _refresh_playit_session()
 
 
 # ---------------------------------------------------------------------------
 # playit.gg
 # ---------------------------------------------------------------------------
 
-def _playit(path, payload=None, auth=None):
+def _playit(path, payload=None, auth=None, _retry_auth=True):
     if auth is None:
         secret = _playit_agent_secret()
         if not secret:
@@ -112,29 +290,68 @@ def _playit(path, payload=None, auth=None):
     if data.get("status") == "error":
         inner = data.get("data", {}) or {}
         message = inner.get("message") or inner.get("type") or str(data)
+        if (
+            _retry_auth
+            and auth.lower().startswith("bearer ")
+            and (message in _PLAYIT_SESSION_EXPIRED or inner.get("type") == "auth")
+        ):
+            expired_session = auth[7:].strip()
+            refreshed = _refresh_playit_session(expired_session)
+            return _playit(
+                path, payload=payload, auth=f"Bearer {refreshed}", _retry_auth=False)
         raise TunnelError(f"playit: {message}")
     if data.get("status") == "fail":
         raise TunnelError(f"playit: {data.get('error', data)}")
     return data.get("data", data)
 
 
-def playit_list_tunnels():
+def _invalidate_playit_cache():
+    with _PLAYIT_DATA_LOCK:
+        _PLAYIT_RUNDATA_CACHE.update(at=0.0, data=None)
+        _PLAYIT_TUNNELS_CACHE.update(at=0.0, data=None)
+
+
+def playit_agent_data(force=False):
+    """Cached rundata avoids hitting Playit's rate-limited endpoint repeatedly."""
+    with _PLAYIT_DATA_LOCK:
+        now = time.monotonic()
+        cached = _PLAYIT_RUNDATA_CACHE
+        if not force and cached["data"] is not None and now - cached["at"] < _PLAYIT_CACHE_TTL:
+            return cached["data"]
+        data = _playit("/v1/agents/rundata")
+        _PLAYIT_RUNDATA_CACHE.update(at=now, data=data)
+        return data
+
+
+def playit_list_tunnels(force=False):
     """All tunnels the local agent's account can see (agent key, read-only)."""
-    data = _playit("/v1/tunnels/list")
-    return data.get("tunnels", []) if isinstance(data, dict) else []
+    with _PLAYIT_DATA_LOCK:
+        now = time.monotonic()
+        cached = _PLAYIT_TUNNELS_CACHE
+        if not force and cached["data"] is not None and now - cached["at"] < _PLAYIT_CACHE_TTL:
+            return cached["data"]
+        data = _playit("/v1/tunnels/list")
+        tunnels = data.get("tunnels", []) if isinstance(data, dict) else []
+        _PLAYIT_TUNNELS_CACHE.update(at=now, data=tunnels)
+        return tunnels
 
 
 def playit_create_tunnel(name, local_port):
     """Create a minecraft-java tunnel -> 127.0.0.1:<local_port>. Returns tunnel id."""
     session = _playit_session()
     if not session:
-        raise TunnelError("No playit session configured (playit_session.txt)")
-    data = _playit("/v1/agents/rundata")
+        raise TunnelError("No Playit session is available")
+    data = playit_agent_data()
     agent_id = data.get("agent_id")
     if not agent_id:
         raise TunnelError("playit agent id not found")
+    safe_name = unicodedata.normalize("NFKD", str(name))
+    safe_name = safe_name.encode("ascii", "ignore").decode("ascii")
+    safe_name = re.sub(r"[^A-Za-z0-9 _-]", "-", safe_name).strip()[:60]
+    if len(safe_name) < 3:
+        safe_name = (safe_name + "-mc")[:60]
     payload = {
-        "name": str(name)[:60],
+        "name": safe_name,
         "protocol": {"type": "raw-ports", "details": {
             "port_type": "tcp", "port_count": 1, "software_description": "Minecraft"}},
         "origin": {"type": "agent", "data": {
@@ -148,6 +365,7 @@ def playit_create_tunnel(name, local_port):
         "enabled": True,
     }
     data = _playit("/v1/tunnels/create", payload=payload, auth=f"Bearer {session}")
+    _invalidate_playit_cache()
     tunnel_id = data.get("id")
     if not tunnel_id:
         raise TunnelError("playit did not return a tunnel id")
@@ -157,9 +375,10 @@ def playit_create_tunnel(name, local_port):
 def playit_delete_tunnel(tunnel_id):
     session = _playit_session()
     if not session:
-        raise TunnelError("No playit session configured (playit_session.txt)")
+        raise TunnelError("No Playit session is available")
     try:
         _playit("/tunnels/delete", payload={"tunnel_id": tunnel_id}, auth=f"Bearer {session}")
+        _invalidate_playit_cache()
     except TunnelError as exc:
         if "TunnelNotFound" in str(exc):
             return
@@ -168,14 +387,182 @@ def playit_delete_tunnel(tunnel_id):
 
 def playit_tunnel_allocation(tunnel_id):
     """(auto_domain, port) once playit has allocated the tunnel, else (None, None)."""
-    for tunnel in playit_list_tunnels():
+    for tunnel in playit_list_tunnels(force=True):
         if tunnel.get("id") != tunnel_id:
             continue
-        for alloc in tunnel.get("public_allocations", []) or []:
-            if alloc.get("type") == "PortAllocation":
-                details = alloc.get("details", {}) or {}
-                return details.get("auto_domain"), details.get("port")
+        auto_domain, port = _tunnel_allocation(tunnel)
+        if auto_domain or port:
+            return auto_domain, port
     return None, None
+
+
+def _tunnel_allocation(tunnel):
+    for allocation in tunnel.get("public_allocations", []) or []:
+        if allocation.get("type") == "PortAllocation":
+            details = allocation.get("details", {}) or {}
+            return details.get("auto_domain"), details.get("port")
+    return None, None
+
+
+def _tunnel_origin(tunnel):
+    origin = tunnel.get("origin", {}) or {}
+    details = origin.get("details", {}) or origin.get("data", {}) or {}
+    config = (
+        details.get("config_data")
+        or details.get("config")
+        or tunnel.get("agent_config")
+        or {}
+    )
+    fields = config.get("fields", []) if isinstance(config, dict) else []
+    values = {
+        str(field.get("name")): str(field.get("value"))
+        for field in fields
+        if isinstance(field, dict) and field.get("name") is not None
+    }
+    return details.get("agent_id") or values.get("agent_id"), values.get("local_port")
+
+
+def _tunnel_hostnames(tunnel):
+    hosts = set()
+    for address in tunnel.get("connect_addresses", []) or []:
+        value = address.get("value", {}) or {}
+        for key in ("address", "domain", "hostname"):
+            host = str(value.get(key) or "").strip().lower().rstrip(".")
+            if host:
+                hosts.add(host.split(":", 1)[0])
+    for allocation in tunnel.get("public_allocations", []) or []:
+        details = allocation.get("details", {}) or {}
+        for key in ("hostname", "auto_domain"):
+            host = str(details.get(key) or "").strip().lower().rstrip(".")
+            if host:
+                hosts.add(host.split(":", 1)[0])
+    return hosts
+
+
+def _playit_agent_id():
+    data = playit_agent_data()
+    agent_id = data.get("agent_id")
+    if not agent_id:
+        raise TunnelError("playit agent id not found")
+    return str(agent_id)
+
+
+def _find_existing_tunnel(server_name, local_port, domain=None, subdomain=None, tunnels=None):
+    """Find an existing tunnel by target plus its domain/name, never port alone."""
+    agent_id = _playit_agent_id()
+    wanted_host = (
+        f"{subdomain}.{domain}".lower().rstrip(".")
+        if domain and subdomain else ""
+    )
+    wanted_subdomain = str(subdomain or "").lower()
+    candidates = []
+    for tunnel in (tunnels if tunnels is not None else playit_list_tunnels()):
+        tunnel_agent, tunnel_port = _tunnel_origin(tunnel)
+        if tunnel_port is None or str(tunnel_port) != str(int(local_port)):
+            continue
+        if tunnel_agent and str(tunnel_agent) != agent_id:
+            continue
+        hosts = _tunnel_hostnames(tunnel)
+        exact_host = bool(wanted_host and wanted_host in hosts)
+        same_subdomain = bool(
+            wanted_subdomain
+            and any(host.split(".", 1)[0] == wanted_subdomain for host in hosts)
+        )
+        same_name = str(tunnel.get("name") or "").strip().casefold() == str(server_name).strip().casefold()
+        rank = 3 if exact_host else 2 if same_subdomain else 1 if same_name else 0
+        if rank:
+            candidates.append((rank, tunnel))
+
+    if not candidates:
+        return None
+    best_rank = max(rank for rank, _tunnel in candidates)
+    best = [tunnel for rank, tunnel in candidates if rank == best_rank]
+    if len(best) > 1:
+        names = ", ".join(str(tunnel.get("name") or tunnel.get("id")) for tunnel in best)
+        raise TunnelError(
+            f"Multiple existing Playit tunnels match {server_name} on port {local_port}: {names}")
+    return best[0]
+
+
+def _known_domain_parts(hostname):
+    hostname = str(hostname or "").lower().rstrip(".")
+    for zone in sorted(CF_ZONES, key=len, reverse=True):
+        suffix = "." + zone
+        if hostname.endswith(suffix):
+            subdomain = hostname[:-len(suffix)]
+            if subdomain and "." not in subdomain:
+                return zone, subdomain
+    return None, None
+
+
+def adopt_existing_tunnel(server_dir, server_name):
+    """Discover and persist a matching Playit tunnel without creating another."""
+    existing = load_state(server_dir)
+    tunnels = playit_list_tunnels()
+    if existing and existing.get("tunnel_id"):
+        tunnel = next(
+            (item for item in tunnels
+             if str(item.get("id")) == str(existing["tunnel_id"])),
+            None,
+        )
+        if tunnel:
+            auto_domain, public_port = _tunnel_allocation(tunnel)
+            if auto_domain:
+                existing["auto_domain"] = auto_domain
+            if public_port:
+                existing["port"] = public_port
+            save_state(server_dir, existing)
+            if auto_domain and public_port and (
+                not existing.get("address") or existing.get("dns_mode") == "pending"
+            ):
+                return setup_tunnel(
+                    server_dir,
+                    server_name,
+                    existing.get("domain") or "luau.online",
+                    existing.get("subdomain") or str(server_name).lower(),
+                )
+            return existing
+    local_port = _read_server_port(server_dir)
+    tunnel = _find_existing_tunnel(
+        server_name, local_port, subdomain=str(server_name).lower(), tunnels=tunnels)
+    if not tunnel:
+        return None
+    tunnel_id = str(tunnel.get("id") or "")
+    auto_domain, public_port = _tunnel_allocation(tunnel)
+    if not tunnel_id or not auto_domain or not public_port:
+        return None
+
+    hostnames = _tunnel_hostnames(tunnel)
+    custom_host = next(
+        (host for host in sorted(hostnames)
+         if _known_domain_parts(host)[0] is not None),
+        "",
+    )
+    domain, subdomain = _known_domain_parts(custom_host)
+    domain = domain or "luau.online"
+    subdomain = subdomain or str(server_name).lower()
+    delegated = False
+    if custom_host:
+        try:
+            delegated = _cf_is_playit_delegated(custom_host)
+        except Exception as exc:
+            print(f"[TUNNEL] Could not inspect existing DNS delegation for {custom_host}: {exc}")
+
+    state = {
+        "tunnel_id": tunnel_id,
+        "auto_domain": auto_domain,
+        "port": public_port,
+        "domain": domain,
+        "subdomain": subdomain,
+        "address": custom_host or f"{auto_domain}:{public_port}",
+        "srv_record_id": None,
+        "cname_record_id": None,
+        "dns_mode": "playit-delegated" if delegated else "existing-playit-domain" if custom_host else "unconfigured",
+        "detected": True,
+    }
+    save_state(server_dir, state)
+    print(f"[TUNNEL] Adopted existing Playit tunnel for {server_name}: {state['address']}")
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +570,22 @@ def playit_tunnel_allocation(tunnel_id):
 # ---------------------------------------------------------------------------
 
 def _cf_token():
-    return _secret_file("cloudflare_token.txt")
+    encrypted = _read_dpapi_json(CF_TOKEN_FILE)
+    if encrypted and encrypted.get("token"):
+        return str(encrypted["token"])
+    legacy_path = os.path.join(core.BASE_DIR, "cloudflare_token.txt")
+    try:
+        with open(legacy_path, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+        if token and os.name == "nt":
+            try:
+                _write_dpapi_json(CF_TOKEN_FILE, {"token": token})
+                os.remove(legacy_path)
+            except Exception as exc:
+                print(f"[TUNNEL] Could not migrate Cloudflare token to DPAPI: {exc}")
+        return token
+    except OSError:
+        return os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
 
 
 def _cf(path, method="GET", payload=None, query=None):
@@ -203,10 +605,10 @@ def _cf(path, method="GET", payload=None, query=None):
 
 def _cf_upsert(record_type, name, body):
     """Create or update a DNS record by type+name; returns the record id."""
-    zone = CF_ZONES.get(_zone_of(name))
-    if not zone:
+    zone = _zone_of(name)
+    zone_id = CF_ZONES.get(zone)
+    if not zone_id:
         raise TunnelError(f"Zone not configured for {name}")
-    zone_id = CF_ZONES[zone]
     existing = _cf(f"/zones/{zone_id}/dns_records", query={"type": record_type, "name": name})
     if existing:
         _cf(f"/zones/{zone_id}/dns_records/{existing[0]['id']}", method="PATCH", payload=body)
@@ -222,6 +624,21 @@ def _zone_of(fqdn):
         if candidate in CF_ZONES:
             return candidate
     raise TunnelError(f"No configured zone matches {fqdn}")
+
+
+def _cf_is_playit_delegated(fqdn):
+    """True if Cloudflare delegates this subdomain to Playit's nameservers."""
+    zone = _zone_of(fqdn)
+    zone_id = CF_ZONES[zone]
+    records = _cf(
+        f"/zones/{zone_id}/dns_records",
+        query={"type": "NS", "name": fqdn},
+    )
+    return any(
+        str(record.get("content", "")).lower().rstrip(".").endswith(
+            ("ns.playit.gg", "playit-dns.com"))
+        for record in (records or [])
+    )
 
 
 def cf_upsert_srv(zone, subdomain, target, port):
@@ -295,29 +712,87 @@ def _read_server_port(server_dir, fallback=25565):
     return fallback
 
 
+def _configure_tunnel_dns(domain, subdomain, auto_domain, public_port, known_hosts=()):
+    address = f"{subdomain}.{domain}" if subdomain else domain
+    address_key = address.lower().rstrip(".")
+    known_hosts = {str(host).lower().rstrip(".") for host in known_hosts}
+    if _cf_is_playit_delegated(address):
+        if address_key not in known_hosts:
+            raise TunnelError(
+                f"{address} is delegated to Playit but is not assigned to this tunnel. "
+                "Choose another subdomain or assign it to this tunnel in Playit.")
+        return None, None, "playit-delegated", address
+
+    srv_id = cf_upsert_srv(domain, subdomain, auto_domain, public_port)
+    cname_id = cf_upsert_cname(domain, subdomain, auto_domain)
+    return srv_id, cname_id, "cloudflare", address
+
+
+def _delete_replaced_dns(old_state, srv_id, cname_id):
+    if not old_state:
+        return
+    if old_state.get("srv_record_id") and old_state["srv_record_id"] != srv_id:
+        cf_delete_record(old_state["srv_record_id"])
+    if old_state.get("cname_record_id") and old_state["cname_record_id"] != cname_id:
+        cf_delete_record(old_state["cname_record_id"])
+
+
 def setup_tunnel(server_dir, server_name, domain, subdomain, local_port=None):
-    """Create the playit tunnel + Cloudflare records. Returns the saved state."""
+    """Create or adopt a Playit tunnel, then configure its chosen DNS name."""
     if domain not in CF_ZONES:
         raise TunnelError(f"Unknown tunnel domain: {domain} (use luau.online or luaisgame.com)")
     port = int(local_port) if local_port else _read_server_port(server_dir)
-    print(f"[TUNNEL] Creating playit tunnel for {server_name} -> 127.0.0.1:{port}")
-    tunnel_id = playit_create_tunnel(server_name, port)
+    old_state = load_state(server_dir)
+    tunnel = None
+    tunnels = playit_list_tunnels(force=True)
+    if old_state and old_state.get("tunnel_id"):
+        tunnel = next(
+            (item for item in tunnels if str(item.get("id")) == str(old_state["tunnel_id"])),
+            None,
+        )
+    if tunnel:
+        _agent_id, existing_port = _tunnel_origin(tunnel)
+        if existing_port and str(existing_port) != str(port):
+            raise TunnelError(
+                f"Existing Playit tunnel targets local port {existing_port}, "
+                f"but {server_name} uses {port}.")
+    if not tunnel:
+        tunnel = _find_existing_tunnel(server_name, port, domain, subdomain, tunnels=tunnels)
 
-    auto_domain = None
-    public_port = None
-    for _ in range(20):
-        time.sleep(2)
+    if tunnel:
+        tunnel_id = str(tunnel["id"])
+        print(f"[TUNNEL] Reusing existing Playit tunnel {tunnel_id} for {server_name}.")
+        auto_domain, public_port = _tunnel_allocation(tunnel)
+    else:
+        print(f"[TUNNEL] Creating playit tunnel for {server_name} -> 127.0.0.1:{port}")
+        tunnel_id = playit_create_tunnel(server_name, port)
+        auto_domain = None
+        public_port = None
+        save_state(server_dir, {
+            "tunnel_id": tunnel_id,
+            "auto_domain": "",
+            "port": None,
+            "domain": domain,
+            "subdomain": subdomain,
+            "address": "",
+            "srv_record_id": None,
+            "cname_record_id": None,
+            "dns_mode": "pending",
+        })
+
+    for _ in range(12 if not (auto_domain and public_port) else 0):
+        time.sleep(5)
         auto_domain, public_port = playit_tunnel_allocation(tunnel_id)
         if auto_domain and public_port:
             break
     if not auto_domain or not public_port:
         raise TunnelError("Tunnel created but playit never assigned a public address")
 
-    print(f"[TUNNEL] {server_name}: {auto_domain}:{public_port} -> DNS {subdomain}.{domain}")
-    srv_id = cf_upsert_srv(domain, subdomain, auto_domain, public_port)
-    cname_id = cf_upsert_cname(domain, subdomain, auto_domain)
-
-    address = f"{subdomain}.{domain}" if subdomain else domain
+    known_hosts = _tunnel_hostnames(tunnel) if tunnel else set()
+    srv_id, cname_id, dns_mode, address = _configure_tunnel_dns(
+        domain, subdomain, auto_domain, public_port, known_hosts)
+    _delete_replaced_dns(old_state, srv_id, cname_id)
+    print(f"[TUNNEL] {server_name}: {auto_domain}:{public_port} -> {address}")
     state = {
         "tunnel_id": tunnel_id,
         "auto_domain": auto_domain,
@@ -327,6 +802,7 @@ def setup_tunnel(server_dir, server_name, domain, subdomain, local_port=None):
         "address": address,
         "srv_record_id": srv_id,
         "cname_record_id": cname_id,
+        "dns_mode": dns_mode,
     }
     save_state(server_dir, state)
     return state
@@ -340,17 +816,30 @@ def update_tunnel_subdomain(server_dir, subdomain, domain=None):
     domain = domain or state["domain"]
     if domain not in CF_ZONES:
         raise TunnelError(f"Unknown tunnel domain: {domain} (use luau.online or luaisgame.com)")
-    srv_id = cf_upsert_srv(domain, subdomain, state["auto_domain"], state["port"])
-    cname_id = cf_upsert_cname(domain, subdomain, state["auto_domain"])
-    if state.get("srv_record_id") and state["srv_record_id"] != srv_id:
-        cf_delete_record(state["srv_record_id"])
-    if state.get("cname_record_id") and state["cname_record_id"] != cname_id:
-        cf_delete_record(state["cname_record_id"])
+    address = f"{subdomain}.{domain}" if subdomain else domain
+    old_address = str(state.get("address") or "").lower().rstrip(".")
+    if state.get("dns_mode") == "playit-delegated" and address.lower().rstrip(".") == old_address:
+        return state
+    known_hosts = {old_address} if old_address else set()
+    try:
+        tunnel = next(
+            (item for item in playit_list_tunnels()
+             if str(item.get("id")) == str(state.get("tunnel_id"))),
+            None,
+        )
+        if tunnel:
+            known_hosts.update(_tunnel_hostnames(tunnel))
+    except Exception as exc:
+        print(f"[TUNNEL] Could not inspect existing tunnel domains: {exc}")
+    srv_id, cname_id, dns_mode, address = _configure_tunnel_dns(
+        domain, subdomain, state["auto_domain"], state["port"], known_hosts)
+    _delete_replaced_dns(state, srv_id, cname_id)
     state["domain"] = domain
     state["subdomain"] = subdomain
-    state["address"] = f"{subdomain}.{domain}" if subdomain else domain
+    state["address"] = address
     state["srv_record_id"] = srv_id
     state["cname_record_id"] = cname_id
+    state["dns_mode"] = dns_mode
     save_state(server_dir, state)
     return state
 
